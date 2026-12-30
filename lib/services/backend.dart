@@ -5,6 +5,7 @@ import 'dart:math';
 
 import '../models/models.dart';
 import 'paths.dart';
+import 'warp_generator.dart';
 
 class BypassBackend {
   BypassBackend({required this.onLog});
@@ -96,6 +97,19 @@ foreach ($root in @("$env:USERPROFILE\Documents","$env:USERPROFILE\Desktop","$en
     return found;
   }
 
+  Future<String?> _querySteamPath() async {
+    try {
+      final res = await _runPs(
+        r"(Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -Name SteamPath -ErrorAction SilentlyContinue).SteamPath",
+        timeoutSec: 5,
+      );
+      final p = '${res.stdout}'.trim();
+      return p.isEmpty ? null : p;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<AppSnapshot> loadSnapshot({bool pingConfigs = false}) async {
     final awgDir = AppPaths.findAmneziaWgDir();
     final awgExe = awgDir.isNotEmpty
@@ -114,7 +128,11 @@ foreach ($root in @("$env:USERPROFILE\Documents","$env:USERPROFILE\Desktop","$en
 
     final wfRunning = sys['wfRunning'] == true;
     final wfProcPath = sys['wfPath'] as String? ?? '';
-    final wfPaths = AppPaths.findWarframeExecutables(runningExePath: wfProcPath);
+    final steamPath = await _querySteamPath();
+    final wfPaths = AppPaths.findWarframeExecutables(
+      runningExePath: wfProcPath,
+      steamPath: steamPath,
+    );
 
     final livePorts = ((sys['udpPorts'] as List?) ?? const [])
         .map((e) => int.tryParse('$e') ?? 0)
@@ -726,8 +744,37 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
     return null;
   }
 
-  Future<({String ip, int ms, String endpoint})> findBestWarpEndpoint({
+  Future<({int major, int minor, String raw})> detectAmneziaWgVersion(
+    String awgExe,
+  ) async {
+    if (!File(awgExe).existsSync()) {
+      return (major: 0, minor: 0, raw: 'missing');
+    }
+    try {
+      final safe = awgExe.replaceAll("'", "''");
+      final res = await _runPs(
+        "(Get-Item -LiteralPath '$safe').VersionInfo.FileVersion",
+        timeoutSec: 6,
+      );
+      final raw = '${res.stdout}'.trim();
+      final m = RegExp(r'(\d+)\.(\d+)').firstMatch(raw);
+      if (m != null) {
+        return (
+          major: int.parse(m.group(1)!),
+          minor: int.parse(m.group(2)!),
+          raw: raw,
+        );
+      }
+      return (major: 2, minor: 0, raw: raw.isEmpty ? 'unknown' : raw);
+    } catch (_) {
+      return (major: 2, minor: 0, raw: 'unknown');
+    }
+  }
+
+  /// Returns ranked WARP IPs preferring distinct /24 subnets + reachable 8.x nodes.
+  Future<List<({String ip, int ms})>> findBestWarpEndpoints({
     bool quiet = false,
+    int limit = 5,
   }) async {
     final samples = <({String ip, int ms})>[];
     await Future.wait(
@@ -737,11 +784,16 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
       }),
     );
     if (samples.isEmpty) {
-      if (!quiet) _warn('ICMP закрыт — беру 162.159.192.1:4500 по умолчанию.');
-      return (ip: '162.159.192.1', ms: 9999, endpoint: '162.159.192.1:4500');
+      if (!quiet) _warn('ICMP закрыт — беру 162.159.192.1 и 8.34.70.5 по умолчанию.');
+      return const [
+        (ip: '162.159.192.1', ms: 9999),
+        (ip: '162.159.193.1', ms: 9999),
+        (ip: '8.34.70.5', ms: 9999),
+      ];
     }
+
     samples.sort((a, b) => a.ms != b.ms ? a.ms.compareTo(b.ms) : a.ip.compareTo(b.ip));
-    final top = samples.take(3).toList();
+    final top = samples.take(6).toList();
     final refined = <({String ip, int ms})>[];
     await Future.wait(
       top.map((s) async {
@@ -751,14 +803,123 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
       }),
     );
     refined.sort((a, b) => a.ms != b.ms ? a.ms.compareTo(b.ms) : a.ip.compareTo(b.ip));
-    final best = refined.first;
-    final ep = '${best.ip}:4500';
-    if (!quiet) _ok('Лучший WARP endpoint: $ep (~${best.ms} ms)');
-    return (ip: best.ip, ms: best.ms, endpoint: ep);
+
+    // Keep distinct /24 prefixes first so fallback never retries the same POP.
+    final out = <({String ip, int ms})>[];
+    final seenPrefix = <String>{};
+    for (final s in refined) {
+      final p = _toSlash24(s.ip) ?? s.ip;
+      if (seenPrefix.add(p)) out.add(s);
+      if (out.length >= limit) break;
+    }
+    if (out.length < limit) {
+      for (final s in refined) {
+        if (!out.any((x) => x.ip == s.ip)) out.add(s);
+        if (out.length >= limit) break;
+      }
+    }
+    if (!quiet) {
+      final best = out.first;
+      final port = WarpGenerator.preferredPortsByIp[best.ip] ?? 4500;
+      _ok('Лучшие WARP endpoints: ${out.take(3).map((e) => '${e.ip} (${e.ms} ms)').join(', ')} [первый: ${best.ip}:$port]');
+    }
+    return out;
   }
 
-  Future<String?> generateAutoWarpConfig({bool saveToLocalFolder = false}) async {
+  Future<({String ip, int ms, String endpoint})> findBestWarpEndpoint({
+    bool quiet = false,
+  }) async {
+    final list = await findBestWarpEndpoints(quiet: quiet);
+    final best = list.first;
+    final port = WarpGenerator.preferredPortsByIp[best.ip] ?? 4500;
+    return (ip: best.ip, ms: best.ms, endpoint: '${best.ip}:$port');
+  }
+
+  Future<({bool ok, String code, int ms, String detail})>
+      _probeTunnelConfig({
+    required String awgExe,
+    required String awgCli,
+    required String confContentPath,
+    required List<String> allowedCidrs,
+    required String resolveArg,
+    String overrideEndpoint = '',
+    bool keepIfOk = true,
+  }) async {
+    await stopTunnel(quiet: true);
+    await _buildSplitConfig(
+      sourceConf: confContentPath,
+      allowedCidrs: allowedCidrs,
+      outPath: AppPaths.splitConfPath,
+      overrideEndpoint: overrideEndpoint,
+    );
+
+    await Process.run(
+      awgExe,
+      ['/installtunnelservice', AppPaths.splitConfPath],
+    );
+
+    var up = false;
+    for (var i = 0; i < 24; i++) {
+      final r = await _runPs(
+        r"$s = Get-Service -Name 'AmneziaWGTunnel$wf_split' -ErrorAction SilentlyContinue; if ($s -and $s.Status -eq 'Running') { 'UP' }",
+      );
+      if ('${r.stdout}'.contains('UP')) {
+        up = true;
+        break;
+      }
+      await Future.delayed(const Duration(milliseconds: 300));
+    }
+    if (!up) {
+      return (ok: false, code: '000', ms: 0, detail: 'служба wf_split не запустилась');
+    }
+
+    for (var w = 0; w < 14; w++) {
+      await Future.delayed(const Duration(milliseconds: 250));
+      final t = await _readAwgTelemetry(awgCli);
+      if (t.hsAge >= 0) break;
+    }
+
+    var check = await _testHttp(
+      'https://content.warframe.com/dynamic/worldState.php',
+      timeoutSec: 5,
+      resolveArg: resolveArg,
+    );
+    if (!check.ok) {
+      await Future.delayed(const Duration(seconds: 1));
+      check = await _testHttp(
+        'https://content.warframe.com/dynamic/worldState.php',
+        timeoutSec: 5,
+        resolveArg: resolveArg,
+      );
+    }
+    if (check.ok) {
+      if (!keepIfOk) await stopTunnel(quiet: true);
+      return (
+        ok: true,
+        code: check.code,
+        ms: check.ms,
+        detail: 'HTTP ${check.code} (${check.ms} ms)',
+      );
+    }
+
+    final t = await _readAwgTelemetry(awgCli);
+    await stopTunnel(quiet: true);
+    return (
+      ok: false,
+      code: check.code,
+      ms: check.ms,
+      detail: 'curl=${check.exit} [${check.err}] | hs=${t.hsText} rx=${formatBytes(t.rx)} tx=${formatBytes(t.tx)}',
+    );
+  }
+
+  Future<String?> generateAutoWarpConfig({
+    bool saveToLocalFolder = false,
+    bool verifyLive = true,
+    bool keepRunningOnSuccess = false,
+    List<String>? allowedCidrs,
+  }) async {
     final awgDir = AppPaths.findAmneziaWgDir();
+    final awgExe = '$awgDir\\amneziawg.exe';
     final awgCli = '$awgDir\\awg.exe';
     if (awgDir.isEmpty || !File(awgCli).existsSync()) {
       _err('awg.exe не найден. Установи AmneziaWG.');
@@ -766,8 +927,15 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
       return null;
     }
 
-    _info('Подбираю самый быстрый endpoint Cloudflare WARP...');
-    final best = await findBestWarpEndpoint();
+    final ver = await detectAmneziaWgVersion(awgExe);
+    final isAwg3 = ver.major >= 3;
+    final isAwg2 = ver.major >= 2;
+    _info(
+      'AmneziaWG: ${ver.raw} -> профиль ${isAwg3 ? 'AWG 3.1' : (isAwg2 ? 'AWG 2.x' : 'AWG 1.x')}',
+    );
+
+    _info('Подбираю самые быстрые endpoints Cloudflare WARP...');
+    final rankedEndpoints = await findBestWarpEndpoints();
 
     _info('Генерирую пару ключей через awg.exe...');
     final gen = await Process.run(awgCli, ['genkey']);
@@ -809,6 +977,7 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
     for (final api in const [
       (url: 'https://api.cloudflareclient.com/v0a2158/reg', ver: 'a-6.10-2158'),
       (url: 'https://api.cloudflareclient.com/v0a4005/reg', ver: 'a-6.30-4005'),
+      (url: 'https://api.cloudflareclient.com/v0a1922/reg', ver: 'a-6.3-1922'),
     ]) {
       final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
       try {
@@ -831,6 +1000,9 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
             respJson = parsed;
             break;
           }
+        } else if (res.statusCode == 429) {
+          _warn('WARP API rate-limit (429) на ${api.url}, пауза 1.5с...');
+          await Future.delayed(const Duration(milliseconds: 1500));
         } else {
           _warn('WARP API ${api.url}: HTTP ${res.statusCode}');
         }
@@ -849,51 +1021,118 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
     final peerPub = (respJson['config']['peers'][0]['public_key']) as String;
     var v4 = (respJson['config']['interface']['addresses']['v4']) as String;
     if (!v4.contains('/')) v4 = '$v4/32';
-    final txBytes = List<int>.generate(12, (_) => rnd.nextInt(256));
-    final txHex = txBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-    final i1 = '<b 0x000100002112a442$txHex>';
-
-    final conf = [
-      '[Interface]',
-      'PrivateKey = $priv',
-      'Address = $v4',
-      'MTU = 1280',
-      'Jc = 8',
-      'Jmin = 119',
-      'Jmax = 597',
-      'S1 = 0',
-      'S2 = 0',
-      'S3 = 0',
-      'S4 = 0',
-      'H1 = 1',
-      'H2 = 2',
-      'H3 = 3',
-      'H4 = 4',
-      'I1 = $i1',
-      '',
-      '[Peer]',
-      'PublicKey = $peerPub',
-      'AllowedIPs = 23.216.134.0/24',
-      'Endpoint = ${best.endpoint}',
-      'PersistentKeepalive = 25',
-      '',
-    ].join('\r\n');
 
     final vault = Directory(AppPaths.vaultDir);
     if (!vault.existsSync()) vault.createSync(recursive: true);
     await _lockAdminAcl(AppPaths.vaultDir);
     final outPath = '${AppPaths.vaultDir}\\warp_auto.conf';
-    File(outPath).writeAsStringSync(conf);
+
+    final probeRoutes = (allowedCidrs != null && allowedCidrs.isNotEmpty)
+        ? allowedCidrs
+        : AppConstants.forcedCdnSubnets;
+    final matrix = WarpGenerator.buildProbeMatrix(rankedEndpoints);
+
+    // Pre-build a default STUN config so we always have a valid fallback file.
+    var chosenParams = WarpGenerator.buildProfile(
+      matrix.first.profile,
+      isAwg3: isAwg3,
+      isAwg2: isAwg2,
+      rng: rnd,
+    );
+    var chosenEndpoint = matrix.first.endpoint;
+    var chosenPing = matrix.first.pingMs;
+    var verified = false;
+    var chosenHttpDetail = '';
+
+    if (verifyLive) {
+      final cdnIps = await _resolveIpv4('content.warframe.com');
+      final cachedCdnIp = cdnIps.isNotEmpty ? cdnIps.first : '23.216.134.9';
+      final resolveArg = 'content.warframe.com:443:$cachedCdnIp';
+      final liveRoutes = <String>{
+        ...probeRoutes,
+        if (_toSlash24(cachedCdnIp) case final s?) s,
+      }.toList();
+
+      final tmpPath = '${AppPaths.vaultDir}\\warp_probe.tmp';
+      for (final cand in matrix) {
+        final params = WarpGenerator.buildProfile(
+          cand.profile,
+          isAwg3: isAwg3,
+          isAwg2: isAwg2,
+          rng: rnd,
+        );
+        final confText = WarpGenerator.renderConfig(
+          privateKey: priv,
+          addressV4: v4,
+          peerPublicKey: peerPub,
+          endpoint: cand.endpoint,
+          allowedCidrs: liveRoutes,
+          params: params,
+        );
+        File(tmpPath).writeAsStringSync(confText);
+        await _lockAdminAcl(tmpPath);
+
+        _info(
+          'Автоподбор: ${cand.profile.shortName} (${params.i1Bytes}B, Jc=${params.jc}) -> ${cand.endpoint}...',
+        );
+        final probe = await _probeTunnelConfig(
+          awgExe: awgExe,
+          awgCli: awgCli,
+          confContentPath: tmpPath,
+          allowedCidrs: liveRoutes,
+          resolveArg: resolveArg,
+          keepIfOk: keepRunningOnSuccess,
+        );
+        if (probe.ok) {
+          chosenParams = params;
+          chosenEndpoint = cand.endpoint;
+          chosenPing = cand.pingMs;
+          chosenHttpDetail = probe.detail;
+          verified = true;
+          break;
+        } else {
+          _warn(
+            'Не прошло ${cand.profile.shortName} @ ${cand.endpoint}: ${probe.detail}',
+          );
+        }
+      }
+      try {
+        if (File(tmpPath).existsSync()) File(tmpPath).deleteSync();
+      } catch (_) {}
+    }
+
+    final finalConf = WarpGenerator.renderConfig(
+      privateKey: priv,
+      addressV4: v4,
+      peerPublicKey: peerPub,
+      endpoint: chosenEndpoint,
+      allowedCidrs: const ['0.0.0.0/0'],
+      params: chosenParams,
+    );
+    File(outPath).writeAsStringSync(finalConf);
     await _lockAdminAcl(outPath);
 
     if (saveToLocalFolder) {
       final d = Directory(AppPaths.localConfigsDir);
       if (!d.existsSync()) d.createSync(recursive: true);
       final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      File('${d.path}\\warp_auto_$ts.conf').writeAsStringSync(conf);
+      final tag = chosenParams.profile.shortName.toLowerCase();
+      File('${d.path}\\warp_auto_${tag}_$ts.conf').writeAsStringSync(finalConf);
     }
 
-    _ok('Создан warp_auto.conf (${best.endpoint}, ~${best.ms} ms, I1=STUN 20B).');
+    if (verified) {
+      _ok(
+        'Создан и проверен warp_auto.conf [${chosenParams.profile.shortName} ${chosenParams.i1Bytes}B, ${isAwg3 ? 'AWG 3.1' : 'AWG 2.x'}, $chosenEndpoint (~${chosenPing < 9999 ? '$chosenPing ms' : 'n/a'}) -> $chosenHttpDetail].',
+      );
+    } else if (verifyLive) {
+      _warn(
+        'Ни один профиль не прошёл живой тест — сохранён warp_auto.conf [${chosenParams.profile.shortName}, $chosenEndpoint] как запасной.',
+      );
+    } else {
+      _ok(
+        'Создан warp_auto.conf [${chosenParams.profile.shortName} ${chosenParams.i1Bytes}B, $chosenEndpoint, ~${chosenPing < 9999 ? '$chosenPing ms' : 'n/a'}].',
+      );
+    }
     return outPath;
   }
 
@@ -1234,15 +1473,21 @@ Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
     await ensureFirewallRules();
 
     var configs = await listConfigs();
+    var generatedInThisRun = false;
     if (configs.isEmpty) {
-      _warn('Конфиги не найдены — создаю новый WARP-конфиг...');
-      final auto = await generateAutoWarpConfig();
+      _warn('Конфиги не найдены — создаю и проверяю новый WARP-конфиг...');
+      final auto = await generateAutoWarpConfig(
+        verifyLive: true,
+        keepRunningOnSuccess: true,
+        allowedCidrs: allowed.toList(),
+      );
       if (auto == null) return false;
+      generatedInThisRun = true;
       configs = await listConfigs();
       if (configs.isEmpty) return false;
     }
 
-    final bestWarp = await findBestWarpEndpoint();
+    final bestWarp = await findBestWarpEndpoint(quiet: generatedInThisRun);
     final extraExcludes = <String>{
       ...allowed,
       ...AppConstants.warpEndpointPool.map(_toSlash24).whereType<String>(),
@@ -1257,80 +1502,78 @@ Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
 
     var activeCfg = '';
     var worked = false;
-    for (final cfg in configs) {
-      final isWarp = RegExp(r'^(162\.159\.|188\.114\.)').hasMatch(cfg.endpointHost) ||
-          cfg.endpointHost == 'engage.cloudflareclient.com';
-      final overrideEp = (isWarp &&
-              bestWarp.ms < 9999 &&
-              (cfg.pingMs >= 9999 || bestWarp.ms < cfg.pingMs - 10))
-          ? bestWarp.endpoint
-          : '';
-      final attempts = overrideEp.isNotEmpty ? [overrideEp, ''] : [''];
+    // If generateAutoWarpConfig just left a verified tunnel up, check it fast first.
+    if (generatedInThisRun) {
+      final fast = await _testHttp(
+        'https://content.warframe.com/dynamic/worldState.php',
+        timeoutSec: 5,
+        resolveArg: resolveArg,
+      );
+      if (fast.ok) {
+        _ok('content.warframe.com -> HTTP ${fast.code} (${fast.ms} ms) через warp_auto.conf');
+        activeCfg = 'warp_auto.conf';
+        worked = true;
+      }
+    }
 
-      for (final epTry in attempts) {
-        final epLabel = epTry.isNotEmpty
-            ? '$epTry (~${bestWarp.ms} ms)'
-            : 'default (${cfg.pingMs < 9999 ? '${cfg.pingMs} ms' : 'n/a'})';
-        _info('Пробую ${cfg.name} [$epLabel]...');
-        await stopTunnel(quiet: true);
-        await _buildSplitConfig(
-          sourceConf: cfg.path,
-          allowedCidrs: allowed.toList(),
-          outPath: AppPaths.splitConfPath,
-          overrideEndpoint: epTry,
-        );
+    if (!worked) {
+      for (final cfg in configs) {
+        final isWarp = RegExp(r'^(162\.159\.|188\.114\.|8\.(34|39|47)\.)').hasMatch(cfg.endpointHost) ||
+            cfg.endpointHost == 'engage.cloudflareclient.com';
+        final overrideEp = (isWarp &&
+                bestWarp.ms < 9999 &&
+                (cfg.pingMs >= 9999 || bestWarp.ms < cfg.pingMs - 10))
+            ? bestWarp.endpoint
+            : '';
+        final attempts = overrideEp.isNotEmpty ? [overrideEp, ''] : [''];
 
-        await Process.run(
-          awgExe,
-          ['/installtunnelservice', AppPaths.splitConfPath],
-        );
-
-        var up = false;
-        for (var i = 0; i < 24; i++) {
-          final r = await _runPs(
-            r"$s = Get-Service -Name 'AmneziaWGTunnel$wf_split' -ErrorAction SilentlyContinue; if ($s -and $s.Status -eq 'Running') { 'UP' }",
+        for (final epTry in attempts) {
+          final epLabel = epTry.isNotEmpty
+              ? '$epTry (~${bestWarp.ms} ms)'
+              : 'default (${cfg.pingMs < 9999 ? '${cfg.pingMs} ms' : 'n/a'})';
+          _info('Пробую ${cfg.name} [$epLabel]...');
+          final probe = await _probeTunnelConfig(
+            awgExe: awgExe,
+            awgCli: awgCli,
+            confContentPath: cfg.path,
+            allowedCidrs: allowed.toList(),
+            resolveArg: resolveArg,
+            overrideEndpoint: epTry,
+            keepIfOk: true,
           );
-          if ('${r.stdout}'.contains('UP')) {
-            up = true;
+          if (probe.ok) {
+            _ok('content.warframe.com -> ${probe.detail} через ${cfg.name} [$epLabel]');
+            activeCfg = cfg.name;
+            worked = true;
             break;
+          } else {
+            _warn('Сбой ${cfg.name}: ${probe.detail}');
           }
-          await Future.delayed(const Duration(milliseconds: 300));
         }
-        if (!up) {
-          _warn('Служба не стартовала с ${cfg.name} ($epLabel).');
-          continue;
-        }
+        if (worked) break;
+      }
+    }
 
-        for (var w = 0; w < 14; w++) {
-          await Future.delayed(const Duration(milliseconds: 250));
-          final t = await _readAwgTelemetry(awgCli);
-          if (t.hsAge >= 0) break;
-        }
-
-        var check = await _testHttp(
+    // Last-resort automatic recovery: if all saved configs failed, generate + live-probe a fresh one.
+    if (!worked && !generatedInThisRun) {
+      _warn('Старые конфиги не сработали — запускаю автогенерацию с живым подбором профиля...');
+      final auto = await generateAutoWarpConfig(
+        verifyLive: true,
+        keepRunningOnSuccess: true,
+        allowedCidrs: allowed.toList(),
+      );
+      if (auto != null) {
+        final verify = await _testHttp(
           'https://content.warframe.com/dynamic/worldState.php',
           timeoutSec: 5,
           resolveArg: resolveArg,
         );
-        if (!check.ok) {
-          await Future.delayed(const Duration(seconds: 1));
-          check = await _testHttp(
-            'https://content.warframe.com/dynamic/worldState.php',
-            timeoutSec: 5,
-            resolveArg: resolveArg,
-          );
-        }
-        if (check.ok) {
-          _ok('content.warframe.com -> HTTP ${check.code} (${check.ms} ms) через ${cfg.name} [$epLabel]');
-          activeCfg = cfg.name;
+        if (verify.ok) {
+          _ok('content.warframe.com -> HTTP ${verify.code} (${verify.ms} ms) через warp_auto.conf');
+          activeCfg = 'warp_auto.conf';
           worked = true;
-          break;
-        } else {
-          final t = await _readAwgTelemetry(awgCli);
-          _warn('Сбой ${cfg.name}: curl=${check.exit} [${check.err}] | hs=${t.hsText} rx=${formatBytes(t.rx)} tx=${formatBytes(t.tx)}');
         }
       }
-      if (worked) break;
     }
 
     if (!worked) {
@@ -1525,7 +1768,24 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
     final ports = <int>{..._readLocalPortsFromLog(), ...AppConstants.defaultUdpPorts}.toList()
       ..sort();
     final portListPs = ports.map((p) => "'$p'").join(',');
-    final wfPaths = AppPaths.findWarframeExecutables();
+    final steamPath = await _querySteamPath();
+    final installs = AppPaths.findAllWarframeInstalls(steamPath: steamPath);
+    final programRules = StringBuffer();
+    for (var i = 0; i < installs.length; i++) {
+      final inst = installs[i];
+      final suffix = i == 0 ? '' : '_${inst.tag}';
+      final exeEsc = inst.exe.replaceAll("'", "''");
+      final lEsc = inst.launcher.replaceAll("'", "''");
+      programRules.writeln("""
+if (Test-Path -LiteralPath '$exeEsc') {
+  \$rules += @{ Name = 'WarframeBypass_Exe${suffix}_In';  Dir = 'Inbound';  Proto = \$null; Ports = \$null; Program = '$exeEsc' }
+  \$rules += @{ Name = 'WarframeBypass_Exe${suffix}_Out'; Dir = 'Outbound'; Proto = \$null; Ports = \$null; Program = '$exeEsc' }
+}
+if (Test-Path -LiteralPath '$lEsc') {
+  \$rules += @{ Name = 'WarframeBypass_Launcher${suffix}_In';  Dir = 'Inbound';  Proto = \$null; Ports = \$null; Program = '$lEsc' }
+  \$rules += @{ Name = 'WarframeBypass_Launcher${suffix}_Out'; Dir = 'Outbound'; Proto = \$null; Ports = \$null; Program = '$lEsc' }
+}""");
+    }
     final res = await _runPs('''
 \$udpPorts = @($portListPs)
 \$rules = @(
@@ -1534,14 +1794,7 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
   @{ Name = 'WarframeBypass_TCP_Chat_In';  Dir = 'Inbound';  Proto = 'TCP'; Ports = @('6695-6710'); Program = \$null },
   @{ Name = 'WarframeBypass_TCP_Chat_Out'; Dir = 'Outbound'; Proto = 'TCP'; Ports = @('6695-6710'); Program = \$null }
 )
-if (Test-Path -LiteralPath '${wfPaths.exe.replaceAll("'", "''")}') {
-  \$rules += @{ Name = 'WarframeBypass_Exe_In';  Dir = 'Inbound';  Proto = \$null; Ports = \$null; Program = '${wfPaths.exe.replaceAll("'", "''")}' }
-  \$rules += @{ Name = 'WarframeBypass_Exe_Out'; Dir = 'Outbound'; Proto = \$null; Ports = \$null; Program = '${wfPaths.exe.replaceAll("'", "''")}' }
-}
-if (Test-Path -LiteralPath '${wfPaths.launcher.replaceAll("'", "''")}') {
-  \$rules += @{ Name = 'WarframeBypass_Launcher_In';  Dir = 'Inbound';  Proto = \$null; Ports = \$null; Program = '${wfPaths.launcher.replaceAll("'", "''")}' }
-  \$rules += @{ Name = 'WarframeBypass_Launcher_Out'; Dir = 'Outbound'; Proto = \$null; Ports = \$null; Program = '${wfPaths.launcher.replaceAll("'", "''")}' }
-}
+$programRules
 \$added = 0
 foreach (\$r in \$rules) {
   if (Get-NetFirewallRule -Name \$r.Name -ErrorAction SilentlyContinue) { continue }
@@ -1602,19 +1855,28 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
     _watchdogMode = mode;
     final ok = await startBypass(mode: mode);
     if (!ok) return;
-    final wfPaths = AppPaths.findWarframeExecutables();
-    if (!File(wfPaths.launcher).existsSync()) {
-      _err('Launcher.exe не найден: ${wfPaths.launcher}');
-      return;
-    }
+    final steamPath = await _querySteamPath();
+    final wfPaths = AppPaths.findWarframeExecutables(steamPath: steamPath);
     final running = await _runPs(
       r"if (Get-Process -Name 'Warframe.x64' -ErrorAction SilentlyContinue) { 'YES' }",
     );
     if (!'${running.stdout}'.contains('YES')) {
-      _info('Запускаю Warframe...');
-      await Process.start(wfPaths.launcher, const [], mode: ProcessStartMode.detached);
+      if (wfPaths.isSteam) {
+        _info('Запускаю Warframe через Steam (steam://rungameid/${AppConstants.warframeSteamAppId})...');
+        await Process.start(
+          'cmd.exe',
+          const ['/c', 'start', '', 'steam://rungameid/${AppConstants.warframeSteamAppId}'],
+          mode: ProcessStartMode.detached,
+        );
+      } else if (File(wfPaths.launcher).existsSync()) {
+        _info('Запускаю Warframe (Standalone)...');
+        await Process.start(wfPaths.launcher, const [], mode: ProcessStartMode.detached);
+      } else {
+        _err('Warframe не найден ни в Steam, ни по пути ${wfPaths.launcher}');
+        return;
+      }
     } else {
-      _info('Warframe уже запущен — включаю контроль туннеля.');
+      _info('Warframe (${wfPaths.edition}) уже запущен — включаю контроль туннеля.');
     }
     _sessionStart = DateTime.now();
     _watchdogTimer?.cancel();
@@ -1662,23 +1924,22 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
   Future<void> createDesktopShortcut() async {
     final exe = Platform.resolvedExecutable;
     final workDir = File(exe).parent.path;
-    final wfPaths = AppPaths.findWarframeExecutables();
-    final icon = File(wfPaths.launcher).existsSync() ? '${wfPaths.launcher},0' : '$exe,0';
+    final icon = '$exe,0';
     await _runPs('''
 \$ws = New-Object -ComObject WScript.Shell
 \$sc = \$ws.CreateShortcut('${AppPaths.bypassShortcut.replaceAll("'", "''")}')
 \$sc.TargetPath = '${exe.replaceAll("'", "''")}'
 \$sc.WorkingDirectory = '${workDir.replaceAll("'", "''")}'
 \$sc.IconLocation = '${icon.replaceAll("'", "''")}'
-\$sc.Description = 'wf_bypass ${AppConstants.version}'
+\$sc.Description = 'wf-split ${AppConstants.version}'
 \$sc.Save()
 ''');
     _ok('Ярлык создан: ${AppPaths.bypassShortcut}');
   }
 
   static String formatBytes(int bytes) {
-    if (bytes >= 1048576) return '${(bytes / 1048576).toStringAsFixed(2)} MB';
-    if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '$bytes B';
+    if (bytes >= 1048576) return '${(bytes / 1048576).toStringAsFixed(2)}\u00A0MB';
+    if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)}\u00A0KB';
+    return '$bytes\u00A0B';
   }
 }

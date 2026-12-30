@@ -141,12 +141,26 @@ class _HomeScreenState extends State<HomeScreen> {
       body: Row(
         children: [
           _buildSidebar(),
-          Container(width: 1, color: AppColors.border),
+          _buildSoftSidebarDivider(),
           Expanded(
             child: Column(
               children: [
                 _buildTopBar(),
-                Container(height: 1, color: AppColors.border),
+                Container(
+                  height: 1,
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.centerLeft,
+                      end: Alignment.centerRight,
+                      colors: [
+                        Colors.transparent,
+                        AppColors.border,
+                        AppColors.border,
+                      ],
+                      stops: [0.0, 0.14, 1.0],
+                    ),
+                  ),
+                ),
                 Expanded(
                   child: Padding(
                     padding: const EdgeInsets.all(20),
@@ -154,6 +168,58 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Soft feathered blur transition instead of a hard 1px vertical seam.
+  Widget _buildSoftSidebarDivider() {
+    return SizedBox(
+      width: 24,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: [
+                  AppColors.sidebar,
+                  Color(0xFF15120D),
+                  AppColors.bg,
+                ],
+                stops: [0.0, 0.45, 1.0],
+              ),
+            ),
+          ),
+          // Subtle blurred bronze sheen dissolving toward top and bottom edges.
+          Center(
+            child: Container(
+              width: 1,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.transparent,
+                    AppColors.borderAccent.withValues(alpha: 0.42),
+                    AppColors.borderAccent.withValues(alpha: 0.42),
+                    Colors.transparent,
+                  ],
+                  stops: const [0.0, 0.22, 0.78, 1.0],
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: AppColors.accentMuted.withValues(alpha: 0.16),
+                    blurRadius: 14,
+                    spreadRadius: 2,
+                  ),
+                ],
+              ),
             ),
           ),
         ],
@@ -282,7 +348,7 @@ class _HomeScreenState extends State<HomeScreen> {
       NavSection.log => 'Лог',
     };
     return Container(
-      height: 56,
+      height: 60,
       padding: const EdgeInsets.symmetric(horizontal: 20),
       color: AppColors.bg,
       child: Row(
@@ -514,7 +580,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   : () => _runAction(
                         'Launch',
                         () => _backend.launchWarframeAndWatch(
-                          mode: BypassMode.relaysAndChat,
+                          mode: BypassMode.cdnOnly,
                         ),
                       ),
             ),
@@ -536,7 +602,7 @@ class _HomeScreenState extends State<HomeScreen> {
         Text(
           snap.tunnel.running && snap.tunnel.routes.isNotEmpty
               ? 'Маршруты wf_split: ${snap.tunnel.routes.join(', ')}  ·  RX ${BypassBackend.formatBytes(snap.tunnel.rxBytes)} / TX ${BypassBackend.formatBytes(snap.tunnel.txBytes)}'
-              : 'Режим «CDN» заворачивает 23.216.134.0/24. «CDN + релеи и чат» добавляет 172.232.0.0/13 (нужно, если у кента серый IP / FailedToJoin).',
+              : '«CDN» и «Запустить Warframe» держат NAT открытым (только 23.216.134.0/24). «CDN + релеи и чат» добавляет 172.232.0.0/13 — может вызвать Strict NAT (172.16.0.2), жми только при FailedToJoin.',
           style: const TextStyle(
             fontFamily: 'Consolas',
             fontSize: 11,

@@ -1,17 +1,82 @@
-# wf_bypass
+<p align="center">
+  <img src="assets/images/app_icon_framed.png" width="112" alt="wf-split logo" />
+</p>
 
-A new Flutter project.
+<h1 align="center">wf-split</h1>
 
-## Getting Started
+<p align="center">
+  <b>Раздельный туннель (AmneziaWG) и фикс конфликтов Zapret для Warframe на Windows</b><br/>
+  Обходит блокировки ТСПУ на CDN, не ломает P2P-пинг и не даёт <code>Strict NAT</code>.
+</p>
 
-This project is a starting point for a Flutter application.
+<p align="center">
+  <a href="https://github.com/KERNiis/wf-split/releases/latest"><img src="https://img.shields.io/github/v/release/KERNiis/wf-split?style=flat-square&color=D8C69A&label=release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-161410?style=flat-square&logo=windows" alt="Windows" />
+  <img src="https://img.shields.io/badge/AmneziaWG-2.x%20%2F%203.1-968666?style=flat-square" alt="AmneziaWG" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2D281F?style=flat-square" alt="MIT License" /></a>
+</p>
 
-A few resources to get you started if this is your first Flutter project:
+---
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+## Зачем это нужно
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Обычный VPN заворачивает весь трафик Warframe — в итоге растёт пинг, рандомизируются UDP-порты и вылезает **`Strict NAT`**. А включённый `Zapret` с пустым `ipset` начинает спамить фейками прямо по игровым портам `4950–4995` и рвать чат `6695–6710`.
+
+**`wf-split`** решает обе проблемы в одном окне:
+
+- Заворачивает в `wf_split` (AmneziaWG) **только** заблокированный CDN (`23.216.134.0/24` и недоступные эндпоинты).
+- Держит **весь P2P** (`UDP 4950–4995` и IP игроков) напрямую — минимальный пинг и `OPEN NAT`.
+- Автоматически чинит конфликты **`Zapret`** (исключает порты и подсети в `game_filter.enabled`, `ipset-exclude-user.txt`, `list-exclude-user.txt` и `ImagePath` службы `zapret`).
+- Сам генерирует личный **WARP / AmneziaWG** конфиг (профили `STUN` с RFC 5389 `FINGERPRINT`, `QUIC Initial`, `SIP INVITE`, `DNS`), подбирает самый быстрый эндпоинт и **проверяет его вживую** на `content.warframe.com`.
+- Поддерживает **Steam** (`steam://rungameid/230410`, парсинг `libraryfolders.vdf`) и **Standalone** версии Warframe.
+
+---
+
+## Маршрутизация трафика
+
+| Трафик | Порты / подсети | Куда идёт | Зачем |
+| :--- | :--- | :--- | :--- |
+| **P2P и игроки** | UDP `4950–4995` + обычные IP | Напрямую (мимо VPN и Zapret) | Минимальный пинг, открытый NAT |
+| **CDN** | `23.216.134.0/24` | `wf_split` (AmneziaWG) | Обход ТСПУ на `content.warframe.com` |
+| **Релеи и чат** *(опционально)* | `172.232.0.0/13` | `wf_split` | Фикс `FailedToJoin` при сером IP / CGNAT |
+
+> **Важно про `Strict NAT (172.16.0.2)`:** собственные STUN-серверы Warframe находятся внутри `172.232.0.0/13`. Поэтому режимы **«Включить (CDN)»** и **«Запустить Warframe»** держат эту подсеть напрямую. Режим **«CDN + релеи и чат»** включайте только если не коннектит к другу за серым IP.
+
+---
+
+## Быстрый старт
+
+1. Установите [**AmneziaWG**](https://github.com/amnezia-vpn/amneziawg-windows-client/releases/latest) (рекомендуется `3.1+`).
+2. *(Если используете для Discord/YouTube)* — [**Zapret**](https://github.com/Flowseal/zapret-discord-youtube/releases/latest).
+3. Скачайте свежий `wf-split-1.0-win64.zip` из [**Releases**](https://github.com/KERNiis/wf-split/releases/latest), распакуйте и запустите `wf_bypass.exe` (от имени администратора).
+4. Нажмите **«Запустить Warframe»** или **«Включить (CDN)»** — если своих `.conf` нет, `wf-split` сам сгенерирует и проверит личный WARP-конфиг.
+
+> **Один ключ = одно устройство.** Никому не передавайте свои `.conf` файлы — на каждом ПК `wf-split` создаёт собственный конфиг автоматически.
+
+---
+
+## Сборка из исходников
+
+Требуется Flutter SDK (stable, `windows-desktop`) и Visual Studio Build Tools (`VCTools`):
+
+```powershell
+flutter pub get
+flutter test
+flutter build windows --release
+```
+
+Готовый билд появится в `build\windows\x64\runner\Release\`.
+
+---
+
+## Вопросы и безопасность
+
+- **Зачем нужны права администратора (UAC)?** Они требуются для управления службой `AmneziaWGTunnel$wf_split`, правил брандмауэра Windows (`WarframeBypass_*`), правки исключений `Zapret` и защиты `C:\ProgramData\WarframeBypass\wf_split.conf` ACL-правами (`SYSTEM` + `Administrators`).
+- **Можно ли откатить все изменения?** Да — вкладка **Zapret → Откатить всё** останавливает `wf_split`, удаляет правила `WarframeBypass_*` и восстанавливает `Zapret` из первого бэкапа.
+- **Проверка кода:** исходники полностью открыты, релизные архивы содержат хэш `SHA256` и собираются через GitHub Actions.
+
+---
+
+## Отказ от ответственности
+
+Неофициальная утилита с открытым исходным кодом. Не связана с Digital Extremes и не аффилирована с Warframe. Шрифты [Unbounded](https://fonts.google.com/specimen/Unbounded) и [Onest](https://fonts.google.com/specimen/Onest) распространяются под лицензией SIL Open Font License (OFL).
