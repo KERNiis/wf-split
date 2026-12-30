@@ -1,0 +1,1684 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import '../models/models.dart';
+import 'paths.dart';
+
+class BypassBackend {
+  BypassBackend({required this.onLog});
+
+  final void Function(String level, String message) onLog;
+
+  String? _cachedZapretDir;
+  final Set<String> _openedUrls = {};
+  Timer? _watchdogTimer;
+  DateTime? _sessionStart;
+  BypassMode _watchdogMode = BypassMode.relaysAndChat;
+  bool _watchdogBusy = false;
+
+  void _info(String msg) => onLog('INFO', msg);
+  void _ok(String msg) => onLog('OK', msg);
+  void _warn(String msg) => onLog('WARN', msg);
+  void _err(String msg) => onLog('ERR', msg);
+
+  Future<ProcessResult> _runPs(String script, {int timeoutSec = 25}) async {
+    final full = '[Console]::OutputEncoding=[Text.Encoding]::UTF8;'
+        '\$ErrorActionPreference="Continue";'
+        '$script';
+    return Process.run(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', full],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    ).timeout(
+      Duration(seconds: timeoutSec),
+      onTimeout: () => ProcessResult(0, -1, '', 'timeout'),
+    );
+  }
+
+  Future<void> openUrl(String url, {bool oncePerSession = false}) async {
+    if (oncePerSession && _openedUrls.contains(url)) return;
+    _openedUrls.add(url);
+    await Process.start(
+      'cmd.exe',
+      ['/c', 'start', '', url],
+      runInShell: false,
+      mode: ProcessStartMode.detached,
+    );
+  }
+
+  Future<void> openFolder(String path) async {
+    final dir = Directory(path);
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    }
+    await Process.start(
+      'explorer.exe',
+      [path],
+      mode: ProcessStartMode.detached,
+    );
+  }
+
+  Future<String> _findZapretDir({bool refresh = false}) async {
+    if (!refresh &&
+        _cachedZapretDir != null &&
+        (_cachedZapretDir!.isEmpty || Directory(_cachedZapretDir!).existsSync())) {
+      return _cachedZapretDir!;
+    }
+    final res = await _runPs(r'''
+$zSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+if ($zSvc) {
+  try {
+    $img = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret' -Name 'ImagePath' -ErrorAction Stop).ImagePath
+    if ($img -match '"?([A-Za-z]:\\[^"]+?\\bin\\winws2?\.exe)') {
+      $cand = Split-Path -Parent (Split-Path -Parent $Matches[1])
+      if (Test-Path -LiteralPath $cand) { Write-Output $cand; exit 0 }
+    }
+  } catch {}
+}
+$zp = Get-Process -Name 'winws2','winws' -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1
+if ($zp) {
+  $cand = Split-Path -Parent (Split-Path -Parent $zp.Path)
+  if (Test-Path -LiteralPath $cand) { Write-Output $cand; exit 0 }
+}
+foreach ($root in @("$env:USERPROFILE\Documents","$env:USERPROFILE\Desktop","$env:USERPROFILE\Downloads",'C:\')) {
+  if (-not (Test-Path -LiteralPath $root)) { continue }
+  $hit = Get-ChildItem -LiteralPath $root -Directory -Filter '*zapret*' -ErrorAction SilentlyContinue |
+    Where-Object { (Test-Path (Join-Path $_.FullName 'bin\winws2.exe')) -or (Test-Path (Join-Path $_.FullName 'bin\winws.exe')) } |
+    Select-Object -First 1
+  if ($hit) { Write-Output $hit.FullName; exit 0 }
+}
+''');
+    final found = (res.stdout as String).trim().split(RegExp(r'\r?\n')).first.trim();
+    _cachedZapretDir = found;
+    return found;
+  }
+
+  Future<AppSnapshot> loadSnapshot({bool pingConfigs = false}) async {
+    final awgDir = AppPaths.findAmneziaWgDir();
+    final awgExe = awgDir.isNotEmpty
+        ? '$awgDir\\amneziawg.exe'
+        : r'C:\Program Files\AmneziaWG\amneziawg.exe';
+    final awgCli = awgDir.isNotEmpty
+        ? '$awgDir\\awg.exe'
+        : r'C:\Program Files\AmneziaWG\awg.exe';
+    final awgInstalled = File(awgExe).existsSync();
+
+    final zapretDir = await _findZapretDir(refresh: true);
+    final sysFuture = _querySystemState(awgCli: awgCli, zapretDir: zapretDir);
+    final warpFuture = _queryWarpFullStatus();
+    final sys = await sysFuture;
+    final warp = await warpFuture;
+
+    final wfRunning = sys['wfRunning'] == true;
+    final wfProcPath = sys['wfPath'] as String? ?? '';
+    final wfPaths = AppPaths.findWarframeExecutables(runningExePath: wfProcPath);
+
+    final livePorts = ((sys['udpPorts'] as List?) ?? const [])
+        .map((e) => int.tryParse('$e') ?? 0)
+        .where((p) => p >= 1024 && p <= 65535)
+        .toList();
+    final nat = _readNatReport(livePorts);
+
+    final st = _loadState();
+    final tunnelRunning = sys['splitRunning'] == true;
+    final routes = ((sys['splitRoutes'] as List?) ?? const [])
+        .map((e) => '$e')
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final otherTunnels = ((sys['otherTunnels'] as List?) ?? const [])
+        .map((e) => '$e')
+        .where((s) => s.isNotEmpty)
+        .toList();
+
+    var hsText = '-';
+    var hsAge = -1;
+    var rx = 0;
+    var tx = 0;
+    if (tunnelRunning && File(awgCli).existsSync()) {
+      final t = await _readAwgTelemetry(awgCli);
+      hsText = t.hsText;
+      hsAge = t.hsAge;
+      rx = t.rx;
+      tx = t.tx;
+    }
+
+    final tunnel = TunnelStatus(
+      running: tunnelRunning,
+      configName: (st['ConfigName'] as String?) ?? '',
+      mode: (st['Mode'] as String?) ?? '',
+      routes: routes,
+      handshakeText: hsText,
+      handshakeAgeSec: hsAge,
+      rxBytes: rx,
+      txBytes: tx,
+      otherTunnels: otherTunnels,
+    );
+
+    final zapret = _buildZapretHealth(
+      zapretDir: zapretDir,
+      running: sys['zapretRunning'] == true,
+      pids: ((sys['zapretPids'] as List?) ?? const [])
+          .map((e) => int.tryParse('$e') ?? 0)
+          .where((p) => p > 0)
+          .toList(),
+      svcPathOk: sys['zapretSvcPathOk'] != false,
+    );
+
+    final configs = await listConfigs(skipPing: !pingConfigs);
+    final vaultCount = _countConfFiles(AppPaths.vaultDir);
+    final localConfigsCount = _countConfFiles(AppPaths.localConfigsDir);
+
+    return AppSnapshot(
+      awgInstalled: awgInstalled,
+      awgDir: awgDir,
+      awgExe: awgExe,
+      awgCli: awgCli,
+      warpFullConnected: warp.connected,
+      warpStatusText: warp.text,
+      warframeRunning: wfRunning,
+      warframeExe: wfPaths.exe,
+      launcherExe: wfPaths.launcher,
+      firewallRuleCount: (sys['fwCount'] as int?) ?? 0,
+      vaultCount: vaultCount,
+      localConfigsCount: localConfigsCount,
+      hasIpv6DefaultRoute: sys['hasIpv6'] == true,
+      tunnel: tunnel,
+      zapret: zapret,
+      nat: nat,
+      configs: configs,
+    );
+  }
+
+  Future<Map<String, dynamic>> _querySystemState({
+    required String awgCli,
+    required String zapretDir,
+  }) async {
+    final res = await _runPs(r'''
+$wf = Get-Process -Name 'Warframe.x64' -ErrorAction SilentlyContinue | Select-Object -First 1
+$wfPath = if ($wf -and $wf.Path) { $wf.Path } else { '' }
+$udpPorts = @()
+if ($wf) {
+  $udpPorts = @(Get-NetUDPEndpoint -OwningProcess $wf.Id -ErrorAction SilentlyContinue |
+    Where-Object { $_.LocalPort -ge 1024 -and $_.LocalPort -le 65535 } |
+    Select-Object -ExpandProperty LocalPort -Unique | Sort-Object)
+}
+$splitSvc = Get-Service -Name 'AmneziaWGTunnel$wf_split' -ErrorAction SilentlyContinue
+$splitRunning = [bool]($splitSvc -and $splitSvc.Status -eq 'Running')
+$splitRoutes = @()
+if ($splitRunning) {
+  $splitRoutes = @(Get-NetRoute -InterfaceAlias 'wf_split' -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object { $_.DestinationPrefix -ne '255.255.255.255/32' -and $_.DestinationPrefix -notmatch '^224\.' } |
+    Select-Object -ExpandProperty DestinationPrefix)
+}
+$others = @(Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -ne 'AmneziaWGTunnel$wf_split' -and $_.Status -eq 'Running' } |
+  ForEach-Object { $_.Name -replace '^AmneziaWGTunnel\$', '' })
+$zProc = @(Get-Process -Name 'winws2','winws' -ErrorAction SilentlyContinue)
+$zPids = @($zProc | Select-Object -ExpandProperty Id)
+$zSvcPathOk = $true
+$zSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+if ($zSvc) {
+  try {
+    $img = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret' -Name 'ImagePath' -ErrorAction Stop).ImagePath
+    if ($img -match '1024-65535' -or ($img -match '4951-4954' -and $img -notmatch '4996')) {
+      $zSvcPathOk = $false
+    }
+  } catch {}
+}
+$fwCount = 0
+try { $fwCount = @(Get-NetFirewallRule -Name 'WarframeBypass_*' -ErrorAction Stop).Count } catch {}
+$hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue).Count -gt 0)
+@{
+  wfRunning      = [bool]$wf
+  wfPath         = $wfPath
+  udpPorts       = $udpPorts
+  splitRunning   = $splitRunning
+  splitRoutes    = $splitRoutes
+  otherTunnels   = $others
+  zapretRunning  = ($zProc.Count -gt 0)
+  zapretPids     = $zPids
+  zapretSvcPathOk = $zSvcPathOk
+  fwCount        = $fwCount
+  hasIpv6        = $hasIpv6
+} | ConvertTo-Json -Compress -Depth 3
+''');
+    final out = (res.stdout as String).trim();
+    if (out.isEmpty) return <String, dynamic>{};
+    try {
+      final line = out.split(RegExp(r'\r?\n')).lastWhere(
+            (l) => l.trim().startsWith('{'),
+            orElse: () => '{}',
+          );
+      return jsonDecode(line) as Map<String, dynamic>;
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
+  Future<({bool connected, String text})> _queryWarpFullStatus() async {
+    if (!File(AppPaths.warpCli).existsSync()) {
+      return (connected: false, text: 'не установлен');
+    }
+    try {
+      final res = await Process.run(
+        AppPaths.warpCli,
+        ['status'],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 4));
+      final txt = (res.stdout as String).replaceAll(RegExp(r'\s+'), ' ').trim();
+      final connected = RegExp(r'\bConnected\b').hasMatch(txt) &&
+          !RegExp(r'\bDisconnected\b').hasMatch(txt);
+      return (connected: connected, text: txt.isEmpty ? 'OFF' : txt);
+    } catch (_) {
+      return (connected: false, text: 'OFF');
+    }
+  }
+
+  Future<({String hsText, int hsAge, int rx, int tx})> _readAwgTelemetry(
+    String awgCli,
+  ) async {
+    var hsText = 'нет';
+    var hsAge = -1;
+    var rx = 0;
+    var tx = 0;
+    try {
+      final hs = await Process.run(
+        awgCli,
+        ['show', AppConstants.tunnelName, 'latest-handshakes'],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 3));
+      final m = RegExp(r'\s(\d+)\s*$').firstMatch('${hs.stdout}');
+      if (m != null) {
+        final epoch = int.tryParse(m.group(1)!) ?? 0;
+        if (epoch > 0) {
+          final now = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+          hsAge = max(0, now - epoch);
+          hsText = hsAge < 60
+              ? '${hsAge}s назад'
+              : '${hsAge ~/ 60}m ${hsAge % 60}s назад';
+        }
+      }
+      final tr = await Process.run(
+        awgCli,
+        ['show', AppConstants.tunnelName, 'transfer'],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 3));
+      final tm = RegExp(r'\s(\d+)\s+(\d+)\s*$').firstMatch('${tr.stdout}');
+      if (tm != null) {
+        rx = int.tryParse(tm.group(1)!) ?? 0;
+        tx = int.tryParse(tm.group(2)!) ?? 0;
+      }
+    } catch (_) {}
+    return (hsText: hsText, hsAge: hsAge, rx: rx, tx: tx);
+  }
+
+  ZapretHealth _buildZapretHealth({
+    required String zapretDir,
+    required bool running,
+    required List<int> pids,
+    required bool svcPathOk,
+  }) {
+    if (zapretDir.isEmpty || !Directory(zapretDir).existsSync()) {
+      return ZapretHealth.missing();
+    }
+    final isV2 = File('$zapretDir\\bin\\winws2.exe').existsSync();
+    var gfOk = !isV2;
+    final gfFile = File('$zapretDir\\utils\\game_filter.enabled');
+    if (isV2 && gfFile.existsSync()) {
+      final gf = gfFile.readAsStringSync();
+      gfOk = gf.contains('mode=disabled') ||
+          (gf.contains('4949') &&
+              gf.contains('4996') &&
+              gf.contains('6694') &&
+              gf.contains('6711'));
+    }
+
+    var ipsetStatus = 'MISSING';
+    final ipsetFile = File('$zapretDir\\lists\\ipset-all.txt');
+    if (ipsetFile.existsSync()) {
+      final lines = ipsetFile
+          .readAsLinesSync()
+          .map((l) => l.trim())
+          .where((l) => l.isNotEmpty)
+          .toList();
+      if (lines.isEmpty) {
+        ipsetStatus = 'ANY';
+      } else if (lines.contains('203.0.113.113/32')) {
+        ipsetStatus = 'NONE';
+      } else {
+        ipsetStatus = 'LOADED (${lines.length})';
+      }
+    }
+
+    var hasBackup = false;
+    var latestBackup = '';
+    final bDir = Directory(AppPaths.backupDir);
+    if (bDir.existsSync()) {
+      final dirs = bDir
+          .listSync()
+          .whereType<Directory>()
+          .map((d) => d.path.split('\\').last)
+          .toList()
+        ..sort();
+      if (dirs.isNotEmpty) {
+        hasBackup = true;
+        latestBackup = dirs.first;
+      }
+    }
+
+    return ZapretHealth(
+      installed: true,
+      dir: zapretDir,
+      running: running,
+      isV2: isV2,
+      gameFilterOk: gfOk,
+      servicePathOk: svcPathOk,
+      ipsetStatus: ipsetStatus,
+      pids: pids,
+      hasBackup: hasBackup,
+      latestBackupName: latestBackup,
+    );
+  }
+
+  List<int> _readLocalPortsFromLog() {
+    final f = File(AppPaths.warframeLog);
+    if (!f.existsSync()) return AppConstants.defaultUdpPorts;
+    RandomAccessFile? raf;
+    try {
+      raf = f.openSync(mode: FileMode.read);
+      final len = min(65536, raf.lengthSync());
+      final bytes = raf.readSync(len);
+      final head = utf8.decode(bytes, allowMalformed: true);
+      final found = RegExp(r'Local binding:\s+localhost:(\d+)')
+          .allMatches(head)
+          .map((m) => int.tryParse(m.group(1)!) ?? 0)
+          .where((p) => p >= 1024 && p <= 65535)
+          .toSet()
+          .toList()
+        ..sort();
+      if (found.isNotEmpty) return found;
+    } catch (_) {
+    } finally {
+      raf?.closeSync();
+    }
+    return AppConstants.defaultUdpPorts;
+  }
+
+  NatReport _readNatReport(List<int> livePorts) {
+    final localPorts = livePorts.isNotEmpty ? livePorts : _readLocalPortsFromLog();
+    final f = File(AppPaths.warframeLog);
+    if (!f.existsSync()) return NatReport.empty(localPorts);
+    RandomAccessFile? raf;
+    var tail = '';
+    try {
+      raf = f.openSync(mode: FileMode.read);
+      final total = raf.lengthSync();
+      final start = max(0, total - 524288);
+      raf.setPositionSync(start);
+      final bytes = raf.readSync(total - start);
+      tail = utf8.decode(bytes, allowMalformed: true);
+    } catch (_) {
+      return NatReport.empty(localPorts);
+    } finally {
+      raf?.closeSync();
+    }
+
+    var publicIp = '';
+    var serverPort = 0;
+    var clientPort = 0;
+    var serverBind = '';
+    var clientBind = '';
+
+    final sMatches =
+        RegExp(r'NAT bound for server to (\d+\.\d+\.\d+\.\d+):(\d+)')
+            .allMatches(tail)
+            .toList();
+    if (sMatches.isNotEmpty) {
+      final last = sMatches.last;
+      publicIp = last.group(1)!;
+      serverPort = int.tryParse(last.group(2)!) ?? 0;
+      serverBind = '$publicIp:$serverPort';
+    }
+    final cMatches =
+        RegExp(r'NAT bound for client to (\d+\.\d+\.\d+\.\d+):(\d+)')
+            .allMatches(tail)
+            .toList();
+    if (cMatches.isNotEmpty) {
+      final last = cMatches.last;
+      if (publicIp.isEmpty) publicIp = last.group(1)!;
+      clientPort = int.tryParse(last.group(2)!) ?? 0;
+      clientBind = '${last.group(1)!}:$clientPort';
+    }
+
+    final errors10054 = RegExp(r'ERROR 10054').allMatches(tail).length;
+    final unacked =
+        RegExp(r'Retransmitting unacked NAT bind').allMatches(tail).length;
+    final strictNat =
+        RegExp(r'Strict NAT|строгий NAT', caseSensitive: false).hasMatch(tail);
+
+    var status = 'UNKNOWN';
+    if (serverPort > 0 && clientPort > 0) {
+      final okS = localPorts.contains(serverPort);
+      final okC = localPorts.contains(clientPort);
+      if (okS && okC && !strictNat) {
+        status = 'OPEN';
+      } else if (!okS || !okC) {
+        status = 'SYMMETRIC';
+      } else {
+        status = 'STRICT';
+      }
+    }
+
+    return NatReport(
+      status: status,
+      serverBind: serverBind,
+      clientBind: clientBind,
+      serverPort: serverPort,
+      clientPort: clientPort,
+      publicIp: publicIp,
+      errors10054: errors10054,
+      unackedBinds: unacked,
+      strictNat: strictNat,
+      localPorts: localPorts,
+    );
+  }
+
+  int _countConfFiles(String dirPath) {
+    final d = Directory(dirPath);
+    if (!d.existsSync()) return 0;
+    try {
+      return d
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.toLowerCase().endsWith('.conf'))
+          .length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Map<String, dynamic> _loadState() {
+    final f = File(AppPaths.stateFile);
+    if (!f.existsSync()) return <String, dynamic>{};
+    try {
+      return jsonDecode(f.readAsStringSync()) as Map<String, dynamic>;
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
+  void _saveState(Map<String, dynamic> data) {
+    final d = Directory(AppPaths.dataDir);
+    if (!d.existsSync()) d.createSync(recursive: true);
+    File(AppPaths.stateFile).writeAsStringSync(jsonEncode(data));
+  }
+
+  Future<void> _lockAdminAcl(String path) async {
+    await Process.run(
+      'icacls.exe',
+      [path, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '*S-1-5-32-544:(F)'],
+    );
+  }
+
+  bool _isValidAwgConfig(File file) {
+    try {
+      final raw = file.readAsStringSync();
+      return raw.contains('[Interface]') &&
+          raw.contains('[Peer]') &&
+          RegExp(r'^PrivateKey\s*=', multiLine: true).hasMatch(raw) &&
+          RegExp(r'^Endpoint\s*=', multiLine: true).hasMatch(raw);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<int> syncVault({bool quiet = false}) async {
+    final vault = Directory(AppPaths.vaultDir);
+    if (!vault.existsSync()) vault.createSync(recursive: true);
+    await _lockAdminAcl(AppPaths.vaultDir);
+
+    var imported = 0;
+    for (final src in [AppPaths.localConfigsDir, AppPaths.downloadsDir]) {
+      final d = Directory(src);
+      if (!d.existsSync()) continue;
+      for (final entity in d.listSync().whereType<File>()) {
+        if (!entity.path.toLowerCase().endsWith('.conf')) continue;
+        if (!_isValidAwgConfig(entity)) continue;
+        final name = entity.path.split('\\').last;
+        final dst = File('${AppPaths.vaultDir}\\$name');
+        final shouldCopy = !dst.existsSync() ||
+            entity
+                .lastModifiedSync()
+                .isAfter(dst.lastModifiedSync());
+        if (shouldCopy) {
+          entity.copySync(dst.path);
+          await _lockAdminAcl(dst.path);
+          imported++;
+        }
+      }
+    }
+    if (!quiet) {
+      final total = _countConfFiles(AppPaths.vaultDir);
+      if (imported > 0) {
+        _ok('Vault обновлён: импортировано $imported (всего $total).');
+      } else {
+        _info('Vault: $total конфиг(ов).');
+      }
+    }
+    return imported;
+  }
+
+  Future<List<AwgConfigInfo>> listConfigs({bool skipPing = false}) async {
+    final sources = <(String path, String label)>[
+      (AppPaths.localConfigsDir, 'configs'),
+      (AppPaths.vaultDir, 'vault'),
+      (AppPaths.downloadsDir, 'downloads'),
+    ];
+    final seen = <String>{};
+    final rawInfos = <AwgConfigInfo>[];
+    for (final s in sources) {
+      final d = Directory(s.$1);
+      if (!d.existsSync()) continue;
+      List<File> files;
+      try {
+        files = d
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.toLowerCase().endsWith('.conf'))
+            .toList();
+      } catch (_) {
+        continue;
+      }
+      for (final f in files) {
+        if (f.path.toLowerCase() == AppPaths.splitConfPath.toLowerCase()) {
+          continue;
+        }
+        final name = f.path.split('\\').last;
+        if (!seen.add(name.toLowerCase())) continue;
+        if (!_isValidAwgConfig(f)) continue;
+        rawInfos.add(_parseConfigInfo(f, s.$2));
+      }
+    }
+
+    List<AwgConfigInfo> out = rawInfos;
+    if (!skipPing && rawInfos.isNotEmpty) {
+      final hosts = rawInfos
+          .map((c) => c.endpointHost)
+          .where((h) => RegExp(r'^\d+\.\d+\.\d+\.\d+$').hasMatch(h))
+          .toSet();
+      final pingMap = <String, int>{};
+      await Future.wait(
+        hosts.map((ip) async {
+          final ms = await _pingOnce(ip, timeoutMs: 700);
+          if (ms != null) pingMap[ip] = ms;
+        }),
+      );
+      out = rawInfos
+          .map(
+            (c) => AwgConfigInfo(
+              name: c.name,
+              path: c.path,
+              source: c.source,
+              endpoint: c.endpoint,
+              endpointHost: c.endpointHost,
+              pingMs: pingMap[c.endpointHost] ?? 9999,
+              jc: c.jc,
+              jmin: c.jmin,
+              jmax: c.jmax,
+              i1Label: c.i1Label,
+              keepalive: c.keepalive,
+              mtu: c.mtu,
+              isAwg3: c.isAwg3,
+              hasRangeKeepalive: c.hasRangeKeepalive,
+              priority: c.priority,
+            ),
+          )
+          .toList();
+    }
+
+    out.sort((a, b) {
+      final p = a.priority.compareTo(b.priority);
+      if (p != 0) return p;
+      final r = (a.hasRangeKeepalive ? 1 : 0).compareTo(b.hasRangeKeepalive ? 1 : 0);
+      if (r != 0) return r;
+      final m = a.pingMs.compareTo(b.pingMs);
+      if (m != 0) return m;
+      return a.name.compareTo(b.name);
+    });
+    return out;
+  }
+
+  AwgConfigInfo _parseConfigInfo(File file, String source) {
+    final name = file.path.split('\\').last;
+    final raw = file.readAsStringSync();
+    String grab(String key) {
+      final m = RegExp('^$key\\s*=\\s*([^\\r\\n]+)',
+              multiLine: true, caseSensitive: false)
+          .firstMatch(raw);
+      return m?.group(1)?.trim() ?? '-';
+    }
+
+    final ep = grab('Endpoint');
+    final epHost = ep.contains(':') ? ep.split(':').first.trim() : '';
+    final i1 = grab('I1');
+    final hasI2 = RegExp(r'^I2\s*=', multiLine: true, caseSensitive: false)
+        .hasMatch(raw);
+    String i1Label;
+    if (i1 == '-') {
+      i1Label = 'нет';
+    } else {
+      final hm = RegExp(r'^<b 0x([0-9a-fA-F]+)>$').firstMatch(i1);
+      if (hm != null) {
+        final bytes = hm.group(1)!.length ~/ 2;
+        i1Label = hasI2 ? '${bytes}B+I2' : '${bytes}B';
+      } else {
+        i1Label = '${i1.length}c';
+      }
+    }
+    final ka = grab('PersistentKeepalive');
+    final hasRangeKa = RegExp(r'^\d+\s*-\s*\d+$').hasMatch(ka);
+    final isAwg3 = RegExp(
+      r'^(ContentPaddingAddition|RekeyAfterTime|KeepaliveTimeout)\s*=',
+      multiLine: true,
+      caseSensitive: false,
+    ).hasMatch(raw);
+    final priority = name.startsWith('AWGWarp')
+        ? 0
+        : (name.toUpperCase().contains('WARP') ? 1 : 2);
+
+    return AwgConfigInfo(
+      name: name,
+      path: file.path,
+      source: source,
+      endpoint: ep,
+      endpointHost: epHost,
+      pingMs: 9999,
+      jc: grab('Jc'),
+      jmin: grab('Jmin'),
+      jmax: grab('Jmax'),
+      i1Label: i1Label,
+      keepalive: ka == '-' ? 'нет' : ka,
+      mtu: grab('MTU'),
+      isAwg3: isAwg3,
+      hasRangeKeepalive: hasRangeKa,
+      priority: priority,
+    );
+  }
+
+  Future<int?> _pingOnce(String ip, {int timeoutMs = 600}) async {
+    try {
+      final res = await Process.run(
+        'ping.exe',
+        ['-n', '1', '-w', '$timeoutMs', ip],
+      ).timeout(Duration(milliseconds: timeoutMs + 1000));
+      final txt = '${res.stdout}';
+      final m = RegExp(r'[=<](\d+)\s*ms', caseSensitive: false).firstMatch(txt);
+      if (res.exitCode == 0 && m != null) {
+        return int.tryParse(m.group(1)!);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<({String ip, int ms, String endpoint})> findBestWarpEndpoint({
+    bool quiet = false,
+  }) async {
+    final samples = <({String ip, int ms})>[];
+    await Future.wait(
+      AppConstants.warpEndpointPool.map((ip) async {
+        final ms = await _pingOnce(ip, timeoutMs: 600);
+        if (ms != null) samples.add((ip: ip, ms: ms));
+      }),
+    );
+    if (samples.isEmpty) {
+      if (!quiet) _warn('ICMP закрыт — беру 162.159.192.1:4500 по умолчанию.');
+      return (ip: '162.159.192.1', ms: 9999, endpoint: '162.159.192.1:4500');
+    }
+    samples.sort((a, b) => a.ms != b.ms ? a.ms.compareTo(b.ms) : a.ip.compareTo(b.ip));
+    final top = samples.take(3).toList();
+    final refined = <({String ip, int ms})>[];
+    await Future.wait(
+      top.map((s) async {
+        final r2 = await _pingOnce(s.ip, timeoutMs: 600);
+        final avg = r2 != null ? ((s.ms + r2) / 2).round() : s.ms;
+        refined.add((ip: s.ip, ms: avg));
+      }),
+    );
+    refined.sort((a, b) => a.ms != b.ms ? a.ms.compareTo(b.ms) : a.ip.compareTo(b.ip));
+    final best = refined.first;
+    final ep = '${best.ip}:4500';
+    if (!quiet) _ok('Лучший WARP endpoint: $ep (~${best.ms} ms)');
+    return (ip: best.ip, ms: best.ms, endpoint: ep);
+  }
+
+  Future<String?> generateAutoWarpConfig({bool saveToLocalFolder = false}) async {
+    final awgDir = AppPaths.findAmneziaWgDir();
+    final awgCli = '$awgDir\\awg.exe';
+    if (awgDir.isEmpty || !File(awgCli).existsSync()) {
+      _err('awg.exe не найден. Установи AmneziaWG.');
+      await openUrl(AppConstants.amneziaWgUrl, oncePerSession: true);
+      return null;
+    }
+
+    _info('Подбираю самый быстрый endpoint Cloudflare WARP...');
+    final best = await findBestWarpEndpoint();
+
+    _info('Генерирую пару ключей через awg.exe...');
+    final gen = await Process.run(awgCli, ['genkey']);
+    final priv = '${gen.stdout}'.trim();
+    if (gen.exitCode != 0 || priv.length < 40) {
+      _err('awg.exe genkey ошибка: ${gen.stderr}'.trim());
+      return null;
+    }
+
+    // Raw ASCII + LF stdin avoids PowerShell encoding bugs on Windows 11.
+    final pubProc = await Process.start(awgCli, ['pubkey']);
+    pubProc.stdin.add(ascii.encode('$priv\n'));
+    await pubProc.stdin.close();
+    final pub = (await pubProc.stdout.transform(utf8.decoder).join()).trim();
+    final pubErr = (await pubProc.stderr.transform(utf8.decoder).join()).trim();
+    final pubCode = await pubProc.exitCode;
+    if (pubCode != 0 || pub.length < 40) {
+      _err('awg.exe pubkey ошибка: ${pubErr.isEmpty ? 'exit $pubCode' : pubErr}');
+      return null;
+    }
+
+    final rnd = Random.secure();
+    const alphabet =
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    String randStr(int len) =>
+        List.generate(len, (_) => alphabet[rnd.nextInt(alphabet.length)]).join();
+    final installId = randStr(22);
+    final payload = jsonEncode({
+      'key': pub,
+      'install_id': installId,
+      'fcm_token': '$installId:APA91b${randStr(100)}',
+      'tos': DateTime.now().toUtc().toIso8601String(),
+      'model': 'PC',
+      'serial_number': installId,
+      'locale': 'en_US',
+    });
+
+    Map<String, dynamic>? respJson;
+    for (final api in const [
+      (url: 'https://api.cloudflareclient.com/v0a2158/reg', ver: 'a-6.10-2158'),
+      (url: 'https://api.cloudflareclient.com/v0a4005/reg', ver: 'a-6.30-4005'),
+    ]) {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+      try {
+        final req = await client.postUrl(Uri.parse(api.url));
+        req.headers.set('CF-Client-Version', api.ver);
+        req.headers.set('User-Agent', 'okhttp/3.12.1');
+        req.headers.contentType = ContentType.json;
+        req.write(payload);
+        final res = await req.close().timeout(const Duration(seconds: 12));
+        final text = await res.transform(utf8.decoder).join();
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          final parsed = jsonDecode(text) as Map<String, dynamic>;
+          final cfg = parsed['config'] as Map<String, dynamic>?;
+          final peers = cfg?['peers'] as List?;
+          final addrs = cfg?['interface']?['addresses'] as Map<String, dynamic>?;
+          if (peers != null &&
+              peers.isNotEmpty &&
+              addrs != null &&
+              addrs['v4'] != null) {
+            respJson = parsed;
+            break;
+          }
+        } else {
+          _warn('WARP API ${api.url}: HTTP ${res.statusCode}');
+        }
+      } catch (e) {
+        _warn('WARP API ${api.url}: $e');
+      } finally {
+        client.close(force: true);
+      }
+    }
+
+    if (respJson == null) {
+      _err('Не удалось зарегистрировать WARP-конфиг.');
+      return null;
+    }
+
+    final peerPub = (respJson['config']['peers'][0]['public_key']) as String;
+    var v4 = (respJson['config']['interface']['addresses']['v4']) as String;
+    if (!v4.contains('/')) v4 = '$v4/32';
+    final txBytes = List<int>.generate(12, (_) => rnd.nextInt(256));
+    final txHex = txBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final i1 = '<b 0x000100002112a442$txHex>';
+
+    final conf = [
+      '[Interface]',
+      'PrivateKey = $priv',
+      'Address = $v4',
+      'MTU = 1280',
+      'Jc = 8',
+      'Jmin = 119',
+      'Jmax = 597',
+      'S1 = 0',
+      'S2 = 0',
+      'S3 = 0',
+      'S4 = 0',
+      'H1 = 1',
+      'H2 = 2',
+      'H3 = 3',
+      'H4 = 4',
+      'I1 = $i1',
+      '',
+      '[Peer]',
+      'PublicKey = $peerPub',
+      'AllowedIPs = 23.216.134.0/24',
+      'Endpoint = ${best.endpoint}',
+      'PersistentKeepalive = 25',
+      '',
+    ].join('\r\n');
+
+    final vault = Directory(AppPaths.vaultDir);
+    if (!vault.existsSync()) vault.createSync(recursive: true);
+    await _lockAdminAcl(AppPaths.vaultDir);
+    final outPath = '${AppPaths.vaultDir}\\warp_auto.conf';
+    File(outPath).writeAsStringSync(conf);
+    await _lockAdminAcl(outPath);
+
+    if (saveToLocalFolder) {
+      final d = Directory(AppPaths.localConfigsDir);
+      if (!d.existsSync()) d.createSync(recursive: true);
+      final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      File('${d.path}\\warp_auto_$ts.conf').writeAsStringSync(conf);
+    }
+
+    _ok('Создан warp_auto.conf (${best.endpoint}, ~${best.ms} ms, I1=STUN 20B).');
+    return outPath;
+  }
+
+  Future<void> _buildSplitConfig({
+    required String sourceConf,
+    required List<String> allowedCidrs,
+    required String outPath,
+    String overrideEndpoint = '',
+  }) async {
+    final parent = File(outPath).parent;
+    if (!parent.existsSync()) parent.createSync(recursive: true);
+    final lines = File(sourceConf).readAsLinesSync();
+    final out = <String>[];
+    var section = '';
+    var hasAllowed = false;
+    var hasKeepalive = false;
+    final cidrText = allowedCidrs.toSet().join(', ');
+
+    for (final line in lines) {
+      final t = line.trim();
+      final sm = RegExp(r'^\[(.+)\]$').firstMatch(t);
+      if (sm != null) {
+        section = sm.group(1)!;
+        out.add(t);
+        continue;
+      }
+      if (section == 'Interface') {
+        if (RegExp(r'^DNS\s*=', caseSensitive: false).hasMatch(t)) continue;
+        final am = RegExp(r'^Address\s*=\s*(.+)$', caseSensitive: false)
+            .firstMatch(t);
+        if (am != null) {
+          final v4 = am
+              .group(1)!
+              .split(',')
+              .map((s) => s.trim())
+              .where((s) => RegExp(r'^\d+\.\d+\.\d+\.\d+').hasMatch(s))
+              .map((s) => s.contains('/') ? s : '$s/32')
+              .toList();
+          if (v4.isNotEmpty) {
+            out.add('Address = ${v4.join(', ')}');
+            continue;
+          }
+        }
+        out.add(line);
+        continue;
+      }
+      if (section == 'Peer') {
+        if (RegExp(r'^AllowedIPs\s*=', caseSensitive: false).hasMatch(t)) {
+          out.add('AllowedIPs = $cidrText');
+          hasAllowed = true;
+          continue;
+        }
+        if (overrideEndpoint.isNotEmpty &&
+            RegExp(r'^Endpoint\s*=', caseSensitive: false).hasMatch(t)) {
+          out.add('Endpoint = $overrideEndpoint');
+          continue;
+        }
+        if (RegExp(r'^PersistentKeepalive\s*=', caseSensitive: false)
+            .hasMatch(t)) {
+          hasKeepalive = true;
+        }
+        out.add(line);
+        continue;
+      }
+      out.add(line);
+    }
+    if (!hasAllowed) out.add('AllowedIPs = $cidrText');
+    if (!hasKeepalive) out.add('PersistentKeepalive = 25');
+
+    File(outPath).writeAsStringSync('${out.join('\r\n')}\r\n');
+    await _lockAdminAcl(outPath);
+  }
+
+  Future<({bool ok, String code, String exit, String err, int ms})>
+      _testHttp(
+    String url, {
+    int timeoutSec = 4,
+    String resolveArg = '',
+  }) async {
+    final sw = Stopwatch()..start();
+    final args = <String>[
+      '-sS',
+      '-o',
+      'NUL',
+      '-w',
+      '%{http_code}|%{exitcode}|%{errormsg}',
+      '--max-time',
+      '$timeoutSec',
+      if (resolveArg.isNotEmpty) ...['--resolve', resolveArg],
+      url,
+    ];
+    try {
+      final res = await Process.run(
+        'curl.exe',
+        args,
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(Duration(seconds: timeoutSec + 3));
+      sw.stop();
+      final combined = '${res.stdout}\n${res.stderr}'.trim();
+      final lines = combined.split(RegExp(r'\r?\n'));
+      final marker = lines.lastWhere(
+        (l) => RegExp(r'^\d{3}\|\d+\|').hasMatch(l),
+        orElse: () => '',
+      );
+      if (marker.isNotEmpty) {
+        final parts = marker.split('|');
+        final code = parts[0];
+        final exit = parts.length > 1 ? parts[1] : '${res.exitCode}';
+        final err = parts.length > 2 ? parts.sublist(2).join('|').trim() : '';
+        if (code != '000') {
+          return (
+            ok: true,
+            code: code,
+            exit: exit,
+            err: '',
+            ms: sw.elapsedMilliseconds,
+          );
+        }
+        return (
+          ok: false,
+          code: '000',
+          exit: exit,
+          err: err,
+          ms: sw.elapsedMilliseconds,
+        );
+      }
+      return (
+        ok: false,
+        code: '000',
+        exit: '${res.exitCode}',
+        err: combined.replaceAll(RegExp(r'\s+'), ' ').trim(),
+        ms: sw.elapsedMilliseconds,
+      );
+    } catch (e) {
+      sw.stop();
+      return (
+        ok: false,
+        code: '000',
+        exit: '-1',
+        err: '$e',
+        ms: sw.elapsedMilliseconds,
+      );
+    }
+  }
+
+  Future<List<String>> _resolveIpv4(String host) async {
+    try {
+      final addrs = await InternetAddress.lookup(
+        host,
+        type: InternetAddressType.IPv4,
+      ).timeout(const Duration(seconds: 3));
+      return addrs.map((a) => a.address).toSet().toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  String? _toSlash24(String ip) {
+    final m = RegExp(r'^(\d+\.\d+\.\d+)\.\d+$').firstMatch(ip);
+    return m != null ? '${m.group(1)}.0/24' : null;
+  }
+
+  Future<bool> _testTcp(String ip, int port, {int timeoutMs = 2500}) async {
+    try {
+      final sock = await Socket.connect(
+        ip,
+        port,
+        timeout: Duration(milliseconds: timeoutMs),
+      );
+      sock.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<ServerScanResult> runServerScan() async {
+    _info('Проверка серверов Warframe, чата и AlecaFrame...');
+    final endpoints = await Future.wait(
+      AppConstants.probeTargets.map((t) async {
+        final ipsFuture = _resolveIpv4(t.host);
+        final httpFuture = _testHttp(t.url, timeoutSec: 4);
+        final ips = await ipsFuture;
+        final http = await httpFuture;
+        return EndpointResult(
+          target: t,
+          ok: http.ok,
+          code: http.code,
+          ms: http.ms,
+          ips: ips,
+          error: http.err,
+        );
+      }),
+    );
+
+    final chatRes = await _runPs(r'''
+$wf = Get-Process -Name 'Warframe.x64' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($wf) {
+  $c = Get-NetTCPConnection -OwningProcess $wf.Id -ErrorAction SilentlyContinue |
+    Where-Object { $_.RemotePort -ge 6695 -and $_.RemotePort -le 6710 -and $_.RemoteAddress -match '^\d+\.\d+\.\d+\.\d+$' } |
+    Select-Object -First 1
+  if ($c) { Write-Output "$($c.RemoteAddress):$($c.RemotePort)"; exit 0 }
+}
+Write-Output '172.232.25.131:6697'
+''');
+    final chatLine = '${chatRes.stdout}'.trim().split(RegExp(r'\r?\n')).last;
+    final chatParts = chatLine.split(':');
+    final chatIp = chatParts.isNotEmpty ? chatParts[0] : AppConstants.chatFallbackIp;
+    final chatPort = chatParts.length > 1 ? (int.tryParse(chatParts[1]) ?? 6697) : 6697;
+    final chatOk = await _testTcp(chatIp, chatPort);
+
+    final pingTargets = const [
+      ('Warframe API (Akamai)', '184.51.226.68'),
+      ('Cloudflare / WARP Edge', '162.159.192.165'),
+      ('Cloudflare DNS', '1.1.1.1'),
+    ];
+    final pings = await Future.wait(
+      pingTargets.map((pt) async {
+        final ms1 = await _pingOnce(pt.$2, timeoutMs: 800);
+        final ms2 = await _pingOnce(pt.$2, timeoutMs: 800);
+        final valid = [?ms1, ?ms2];
+        if (valid.isEmpty) {
+          return PingResult(label: pt.$1, ip: pt.$2, ok: false, ms: 0);
+        }
+        final avg = valid.reduce((a, b) => a + b) / valid.length;
+        return PingResult(label: pt.$1, ip: pt.$2, ok: true, ms: avg);
+      }),
+    );
+
+    _ok('Проверка серверов завершена.');
+    return ServerScanResult(
+      endpoints: endpoints,
+      chat: ChatCheckResult(ip: chatIp, port: chatPort, ok: chatOk),
+      pings: pings,
+    );
+  }
+
+  Future<void> stopTunnel({bool quiet = false}) async {
+    final awgDir = AppPaths.findAmneziaWgDir();
+    final awgExe = '$awgDir\\amneziawg.exe';
+    final chk = await _runPs(
+      r"$s = Get-Service -Name 'AmneziaWGTunnel$wf_split' -ErrorAction SilentlyContinue; if ($s) { 'EXISTS' }",
+    );
+    if (!'${chk.stdout}'.contains('EXISTS')) {
+      if (!quiet) _info('Туннель wf_split уже выключен.');
+      return;
+    }
+    if (!quiet) _info('Останавливаю wf_split...');
+    if (awgDir.isNotEmpty && File(awgExe).existsSync()) {
+      await Process.run(awgExe, ['/uninstalltunnelservice', AppConstants.tunnelName]);
+    } else {
+      await _runPs(
+        r"Stop-Service -Name 'AmneziaWGTunnel$wf_split' -Force -ErrorAction SilentlyContinue; sc.exe delete 'AmneziaWGTunnel$wf_split' 2>$null | Out-Null",
+      );
+    }
+    for (var i = 0; i < 20; i++) {
+      final r = await _runPs(
+        r"$s = Get-Service -Name 'AmneziaWGTunnel$wf_split' -ErrorAction SilentlyContinue; if (-not $s) { 'GONE' }",
+      );
+      if ('${r.stdout}'.contains('GONE')) break;
+      await Future.delayed(const Duration(milliseconds: 250));
+    }
+    if (!quiet) _ok('Туннель wf_split остановлен.');
+  }
+
+  Future<bool> startBypass({required BypassMode mode}) async {
+    final awgDir = AppPaths.findAmneziaWgDir();
+    if (awgDir.isEmpty) {
+      _err('AmneziaWG не установлен. Открываю страницу загрузки.');
+      await openUrl(AppConstants.amneziaWgUrl, oncePerSession: true);
+      return false;
+    }
+    final awgExe = '$awgDir\\amneziawg.exe';
+    final awgCli = '$awgDir\\awg.exe';
+
+    final zapDir = await _findZapretDir(refresh: true);
+    if (zapDir.isEmpty) {
+      _warn('Zapret не найден (нужен только для Discord/YouTube). Продолжаю.');
+    }
+
+    await syncVault(quiet: true);
+
+    final warp = await _queryWarpFullStatus();
+    if (warp.connected) {
+      _warn('Включён полный Cloudflare WARP — отключаю, чтобы не ломать P2P NAT...');
+      await Process.run(AppPaths.warpCli, ['disconnect']);
+      await Future.delayed(const Duration(seconds: 2));
+    }
+
+    final otherRes = await _runPs(r'''
+Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -ne 'AmneziaWGTunnel$wf_split' -and $_.Status -eq 'Running' } |
+  ForEach-Object { $_.Name -replace '^AmneziaWGTunnel\$', '' }
+''');
+    final others = '${otherRes.stdout}'
+        .split(RegExp(r'\r?\n'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (others.isNotEmpty) {
+      _warn('Работает другой туннель AmneziaWG: ${others.join(', ')}. Выключи его в окне AmneziaWG, если это 0.0.0.0/0.');
+    }
+
+    await stopTunnel(quiet: true);
+
+    // Resolve content.warframe.com BEFORE bringing Wintun up to avoid DNS blink.
+    final cdnIps = await _resolveIpv4('content.warframe.com');
+    final cachedCdnIp = cdnIps.isNotEmpty ? cdnIps.first : '23.216.134.9';
+    final resolveArg = 'content.warframe.com:443:$cachedCdnIp';
+
+    final allowed = <String>{...AppConstants.forcedCdnSubnets};
+    for (final ip in cdnIps) {
+      final s = _toSlash24(ip);
+      if (s != null) allowed.add(s);
+    }
+
+    if (mode == BypassMode.relaysAndChat) {
+      allowed.addAll(AppConstants.relaySubnets);
+    }
+
+    _info('Проверяю доступность серверов напрямую...');
+    final wfTargets = mode == BypassMode.relaysAndChat
+        ? AppConstants.probeTargets
+        : AppConstants.probeTargets.where((t) => t.group == 'WF');
+    for (final t in wfTargets) {
+      final r = await _testHttp(t.url, timeoutSec: 3);
+      if (!r.ok) {
+        final ips = await _resolveIpv4(t.host);
+        for (final ip in ips) {
+          final s = _toSlash24(ip);
+          if (s != null) allowed.add(s);
+        }
+        _warn('${t.name} недоступен напрямую -> добавлен в туннель.');
+      }
+    }
+
+    await ensureFirewallRules();
+
+    var configs = await listConfigs();
+    if (configs.isEmpty) {
+      _warn('Конфиги не найдены — создаю новый WARP-конфиг...');
+      final auto = await generateAutoWarpConfig();
+      if (auto == null) return false;
+      configs = await listConfigs();
+      if (configs.isEmpty) return false;
+    }
+
+    final bestWarp = await findBestWarpEndpoint();
+    final extraExcludes = <String>{
+      ...allowed,
+      ...AppConstants.warpEndpointPool.map(_toSlash24).whereType<String>(),
+      ...configs
+          .map((c) => _toSlash24(c.endpointHost))
+          .whereType<String>(),
+    };
+    await fixZapret(extraSubnets: extraExcludes.toList());
+
+    _info('Маршруты wf_split: ${allowed.join(', ')}');
+    _info('Прямой P2P: UDP 4950-4995 и IP игроков.');
+
+    var activeCfg = '';
+    var worked = false;
+    for (final cfg in configs) {
+      final isWarp = RegExp(r'^(162\.159\.|188\.114\.)').hasMatch(cfg.endpointHost) ||
+          cfg.endpointHost == 'engage.cloudflareclient.com';
+      final overrideEp = (isWarp &&
+              bestWarp.ms < 9999 &&
+              (cfg.pingMs >= 9999 || bestWarp.ms < cfg.pingMs - 10))
+          ? bestWarp.endpoint
+          : '';
+      final attempts = overrideEp.isNotEmpty ? [overrideEp, ''] : [''];
+
+      for (final epTry in attempts) {
+        final epLabel = epTry.isNotEmpty
+            ? '$epTry (~${bestWarp.ms} ms)'
+            : 'default (${cfg.pingMs < 9999 ? '${cfg.pingMs} ms' : 'n/a'})';
+        _info('Пробую ${cfg.name} [$epLabel]...');
+        await stopTunnel(quiet: true);
+        await _buildSplitConfig(
+          sourceConf: cfg.path,
+          allowedCidrs: allowed.toList(),
+          outPath: AppPaths.splitConfPath,
+          overrideEndpoint: epTry,
+        );
+
+        await Process.run(
+          awgExe,
+          ['/installtunnelservice', AppPaths.splitConfPath],
+        );
+
+        var up = false;
+        for (var i = 0; i < 24; i++) {
+          final r = await _runPs(
+            r"$s = Get-Service -Name 'AmneziaWGTunnel$wf_split' -ErrorAction SilentlyContinue; if ($s -and $s.Status -eq 'Running') { 'UP' }",
+          );
+          if ('${r.stdout}'.contains('UP')) {
+            up = true;
+            break;
+          }
+          await Future.delayed(const Duration(milliseconds: 300));
+        }
+        if (!up) {
+          _warn('Служба не стартовала с ${cfg.name} ($epLabel).');
+          continue;
+        }
+
+        for (var w = 0; w < 14; w++) {
+          await Future.delayed(const Duration(milliseconds: 250));
+          final t = await _readAwgTelemetry(awgCli);
+          if (t.hsAge >= 0) break;
+        }
+
+        var check = await _testHttp(
+          'https://content.warframe.com/dynamic/worldState.php',
+          timeoutSec: 5,
+          resolveArg: resolveArg,
+        );
+        if (!check.ok) {
+          await Future.delayed(const Duration(seconds: 1));
+          check = await _testHttp(
+            'https://content.warframe.com/dynamic/worldState.php',
+            timeoutSec: 5,
+            resolveArg: resolveArg,
+          );
+        }
+        if (check.ok) {
+          _ok('content.warframe.com -> HTTP ${check.code} (${check.ms} ms) через ${cfg.name} [$epLabel]');
+          activeCfg = cfg.name;
+          worked = true;
+          break;
+        } else {
+          final t = await _readAwgTelemetry(awgCli);
+          _warn('Сбой ${cfg.name}: curl=${check.exit} [${check.err}] | hs=${t.hsText} rx=${formatBytes(t.rx)} tx=${formatBytes(t.tx)}');
+        }
+      }
+      if (worked) break;
+    }
+
+    if (!worked) {
+      await stopTunnel(quiet: true);
+      _err('Ни один конфиг не пробил content.warframe.com.');
+      return false;
+    }
+
+    _saveState({
+      'ConfigName': activeCfg,
+      'AllowedCidrs': allowed.toList(),
+      'Mode': mode == BypassMode.relaysAndChat ? 'RELAYS' : 'CDN',
+      'StartedAt': DateTime.now().toIso8601String(),
+    });
+    return true;
+  }
+
+  String _buildExcludedRange(List<int> excludePorts) {
+    final sorted = excludePorts
+        .where((p) => p >= 1024 && p <= 65535)
+        .toSet()
+        .toList()
+      ..sort();
+    final ranges = <String>[];
+    var cursor = 1024;
+    for (final p in sorted) {
+      if (p < cursor) continue;
+      if (p > cursor) {
+        final hi = p - 1;
+        ranges.add(cursor == hi ? '$cursor' : '$cursor-$hi');
+      }
+      cursor = p + 1;
+    }
+    if (cursor <= 65535) {
+      ranges.add(cursor == 65535 ? '65535' : '$cursor-65535');
+    }
+    return ranges.join(',');
+  }
+
+  void _appendUniqueLines(String filePath, List<String> items) {
+    final f = File(filePath);
+    final existing = f.existsSync()
+        ? f.readAsLinesSync().map((l) => l.trim()).where((l) => l.isNotEmpty).toList()
+        : <String>[];
+    var changed = false;
+    for (final item in items) {
+      if (item.isEmpty || existing.contains(item)) continue;
+      existing.add(item);
+      changed = true;
+    }
+    if (changed) {
+      f.writeAsStringSync('${existing.join('\r\n')}\r\n');
+    }
+  }
+
+  String _backupZapretFiles(List<String> files) {
+    final stamp = DateTime.now()
+        .toIso8601String()
+        .replaceAll(RegExp(r'[:\.]'), '-')
+        .substring(0, 19);
+    final bDir = Directory('${AppPaths.backupDir}\\$stamp');
+    bDir.createSync(recursive: true);
+    for (final p in files) {
+      final f = File(p);
+      if (f.existsSync()) {
+        f.copySync('${bDir.path}\\${p.split('\\').last}');
+      }
+    }
+    return bDir.path;
+  }
+
+  Future<void> fixZapret({List<String> extraSubnets = const []}) async {
+    final zDir = await _findZapretDir(refresh: true);
+    if (zDir.isEmpty) {
+      _warn('Zapret не найден — пропускаю.');
+      return;
+    }
+    final isV2 = File('$zDir\\bin\\winws2.exe').existsSync();
+    final gfPath = '$zDir\\utils\\game_filter.enabled';
+    final ipExPath = '$zDir\\lists\\ipset-exclude-user.txt';
+    final domExPath = '$zDir\\lists\\list-exclude-user.txt';
+
+    final livePorts = _readLocalPortsFromLog();
+    final udpEx = <int>{
+      for (var p = AppConstants.peerUdpStart; p <= AppConstants.peerUdpEnd; p++) p,
+      ...livePorts,
+    }.toList();
+    final tcpEx = <int>[
+      for (var p = AppConstants.chatTcpStart; p <= AppConstants.chatTcpEnd; p++) p,
+    ];
+    final tcpRange = _buildExcludedRange(tcpEx);
+    final udpRange = _buildExcludedRange(udpEx);
+    final gfDesired = 'mode=all\r\ntcp=$tcpRange\r\nudp=$udpRange\r\n';
+    final gfCurrent = File(gfPath).existsSync() ? File(gfPath).readAsStringSync() : '';
+    final gfNeedsFix = isV2 && gfCurrent.trim() != gfDesired.trim();
+
+    final subnets = <String>{
+      ...AppConstants.baseExcludeSubnets,
+      ...extraSubnets,
+    }.toList();
+
+    final patchRes = await _runPs('''
+\$zSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+if (-not \$zSvc) { Write-Output 'NOSVC'; exit 0 }
+\$oldImg = (Get-ItemProperty -LiteralPath '${AppConstants.zapretSvcKey}' -Name 'ImagePath' -ErrorAction Stop).ImagePath
+\$newImg = \$oldImg
+\$newImg = [regex]::Replace(\$newImg, '(--wf-tcp-out=[^\\s]*?)(?:1024-65535|1024-6694,6711-65535)', "`\${1}$tcpRange")
+\$newImg = [regex]::Replace(\$newImg, '(--filter-tcp=)(?:1024-65535|1024-6694,6711-65535)', "`\${1}$tcpRange")
+\$newImg = [regex]::Replace(\$newImg, '(--wf-udp-out=[^\\s]*?)(?:1024-65535|1024-4949,4951-4954,4956-65535)', "`\${1}$udpRange")
+\$newImg = [regex]::Replace(\$newImg, '(--filter-udp=)(?:1024-65535|1024-4949,4951-4954,4956-65535)', "`\${1}$udpRange")
+if (\$newImg -ne \$oldImg) {
+  Set-ItemProperty -LiteralPath '${AppConstants.zapretSvcKey}' -Name 'ImagePath' -Value \$newImg
+  Write-Output 'PATCHED'
+} else {
+  Write-Output 'UNCHANGED'
+}
+''');
+    final svcPatched = '${patchRes.stdout}'.contains('PATCHED');
+
+    if (gfNeedsFix || svcPatched) {
+      final b = _backupZapretFiles([gfPath, ipExPath, domExPath]);
+      _info('Бэкап Zapret: $b');
+    }
+    if (gfNeedsFix) {
+      File(gfPath).writeAsStringSync(gfDesired);
+      _ok('Обновлён game_filter.enabled (исключены UDP 4950-4995 и TCP 6695-6710).');
+    } else if (isV2) {
+      _ok('game_filter.enabled уже не трогает порты Warframe.');
+    } else {
+      _info('Zapret 1.x — формат game_filter.enabled оставлен как есть.');
+    }
+    if (svcPatched) {
+      _ok('Обновлён ImagePath службы zapret.');
+    }
+
+    _appendUniqueLines(ipExPath, subnets);
+    _appendUniqueLines(domExPath, AppConstants.baseExcludeDomains);
+
+    final restart = await _runPs(r'''
+$zSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+if ($zSvc -and $zSvc.Status -eq 'Running') {
+  Restart-Service -Name 'zapret' -Force -ErrorAction SilentlyContinue
+  Write-Output 'RESTARTED'
+}
+''');
+    if ((gfNeedsFix || svcPatched) && '${restart.stdout}'.contains('RESTARTED')) {
+      _ok('Служба zapret перезапущена.');
+    } else if (!'${restart.stdout}'.contains('RESTARTED')) {
+      final wp = await _runPs(
+        r"if (Get-Process -Name 'winws2','winws' -ErrorAction SilentlyContinue) { 'WIN' }",
+      );
+      if ((gfNeedsFix || svcPatched) && '${wp.stdout}'.contains('WIN')) {
+        _warn('winws2.exe запущен из окна — перезапусти свой батник Zapret.');
+      }
+    }
+  }
+
+  Future<void> toggleZapretIpset() async {
+    final zDir = await _findZapretDir(refresh: true);
+    if (zDir.isEmpty) {
+      _err('Zapret не найден.');
+      return;
+    }
+    final ipsetFile = File('$zDir\\lists\\ipset-all.txt');
+    final backupFile = File('$zDir\\lists\\ipset-all.txt.backup');
+    final cur = _buildZapretHealth(
+      zapretDir: zDir,
+      running: false,
+      pids: const [],
+      svcPathOk: true,
+    ).ipsetStatus;
+
+    _backupZapretFiles([ipsetFile.path]);
+    if (cur == 'ANY') {
+      if (!backupFile.existsSync()) {
+        _err('Не найден ipset-all.txt.backup.');
+        return;
+      }
+      backupFile.copySync(ipsetFile.path);
+      _ok('IPSet переключён: ANY -> LOADED.');
+    } else {
+      ipsetFile.writeAsStringSync('');
+      _ok('IPSet переключён: $cur -> ANY.');
+    }
+    await _runPs(r'''
+$zSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -Force -ErrorAction SilentlyContinue }
+''');
+  }
+
+  Future<void> ensureFirewallRules() async {
+    final ports = <int>{..._readLocalPortsFromLog(), ...AppConstants.defaultUdpPorts}.toList()
+      ..sort();
+    final portListPs = ports.map((p) => "'$p'").join(',');
+    final wfPaths = AppPaths.findWarframeExecutables();
+    final res = await _runPs('''
+\$udpPorts = @($portListPs)
+\$rules = @(
+  @{ Name = 'WarframeBypass_UDP_In';       Dir = 'Inbound';  Proto = 'UDP'; Ports = \$udpPorts; Program = \$null },
+  @{ Name = 'WarframeBypass_UDP_Out';      Dir = 'Outbound'; Proto = 'UDP'; Ports = \$udpPorts; Program = \$null },
+  @{ Name = 'WarframeBypass_TCP_Chat_In';  Dir = 'Inbound';  Proto = 'TCP'; Ports = @('6695-6710'); Program = \$null },
+  @{ Name = 'WarframeBypass_TCP_Chat_Out'; Dir = 'Outbound'; Proto = 'TCP'; Ports = @('6695-6710'); Program = \$null }
+)
+if (Test-Path -LiteralPath '${wfPaths.exe.replaceAll("'", "''")}') {
+  \$rules += @{ Name = 'WarframeBypass_Exe_In';  Dir = 'Inbound';  Proto = \$null; Ports = \$null; Program = '${wfPaths.exe.replaceAll("'", "''")}' }
+  \$rules += @{ Name = 'WarframeBypass_Exe_Out'; Dir = 'Outbound'; Proto = \$null; Ports = \$null; Program = '${wfPaths.exe.replaceAll("'", "''")}' }
+}
+if (Test-Path -LiteralPath '${wfPaths.launcher.replaceAll("'", "''")}') {
+  \$rules += @{ Name = 'WarframeBypass_Launcher_In';  Dir = 'Inbound';  Proto = \$null; Ports = \$null; Program = '${wfPaths.launcher.replaceAll("'", "''")}' }
+  \$rules += @{ Name = 'WarframeBypass_Launcher_Out'; Dir = 'Outbound'; Proto = \$null; Ports = \$null; Program = '${wfPaths.launcher.replaceAll("'", "''")}' }
+}
+\$added = 0
+foreach (\$r in \$rules) {
+  if (Get-NetFirewallRule -Name \$r.Name -ErrorAction SilentlyContinue) { continue }
+  \$p = @{ Name = \$r.Name; DisplayName = "Warframe Bypass: \$(\$r.Name)"; Direction = \$r.Dir; Action = 'Allow'; Profile = 'Any'; Enabled = 'True' }
+  if (\$r.Proto) { \$p.Protocol = \$r.Proto; \$p.LocalPort = \$r.Ports }
+  if (\$r.Program) { \$p.Program = \$r.Program }
+  if (\$r.Proto -eq 'TCP' -and \$r.Dir -eq 'Outbound') { \$p.Remove('LocalPort'); \$p.RemotePort = \$r.Ports }
+  New-NetFirewallRule @p -ErrorAction Stop | Out-Null
+  \$added++
+}
+\$ssdp = Get-Service -Name 'SSDPSRV' -ErrorAction SilentlyContinue
+if (\$ssdp -and \$ssdp.Status -ne 'Running') { Start-Service -Name 'SSDPSRV' -ErrorAction SilentlyContinue }
+Write-Output "ADDED=\$added"
+''');
+    final m = RegExp(r'ADDED=(\d+)').firstMatch('${res.stdout}');
+    final added = m != null ? int.tryParse(m.group(1)!) ?? 0 : 0;
+    if (added > 0) {
+      _ok('Брандмауэр: добавлено $added правил (UDP ${ports.join(',')}, TCP 6695-6710).');
+    } else {
+      _ok('Брандмауэр: правила уже на месте (UDP ${ports.join(',')}, TCP 6695-6710).');
+    }
+  }
+
+  Future<void> rollbackAll() async {
+    await stopTunnel();
+    await _runPs(
+      r"Get-NetFirewallRule -Name 'WarframeBypass_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue",
+    );
+    _ok('Правила WarframeBypass_* удалены.');
+
+    final zDir = await _findZapretDir(refresh: true);
+    final bRoot = Directory(AppPaths.backupDir);
+    if (zDir.isNotEmpty && bRoot.existsSync()) {
+      final dirs = bRoot.listSync().whereType<Directory>().toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+      if (dirs.isNotEmpty) {
+        final oldest = dirs.first.path;
+        final map = {
+          'game_filter.enabled': '$zDir\\utils\\game_filter.enabled',
+          'ipset-exclude-user.txt': '$zDir\\lists\\ipset-exclude-user.txt',
+          'list-exclude-user.txt': '$zDir\\lists\\list-exclude-user.txt',
+          'ipset-all.txt': '$zDir\\lists\\ipset-all.txt',
+        };
+        for (final entry in map.entries) {
+          final src = File('$oldest\\${entry.key}');
+          if (src.existsSync()) src.copySync(entry.value);
+        }
+        await _runPs(r'''
+$zSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -Force -ErrorAction SilentlyContinue }
+''');
+        _ok('Файлы Zapret восстановлены из бэкапа ${oldest.split('\\').last}.');
+      }
+    }
+  }
+
+  Future<void> launchWarframeAndWatch({required BypassMode mode}) async {
+    _watchdogMode = mode;
+    final ok = await startBypass(mode: mode);
+    if (!ok) return;
+    final wfPaths = AppPaths.findWarframeExecutables();
+    if (!File(wfPaths.launcher).existsSync()) {
+      _err('Launcher.exe не найден: ${wfPaths.launcher}');
+      return;
+    }
+    final running = await _runPs(
+      r"if (Get-Process -Name 'Warframe.x64' -ErrorAction SilentlyContinue) { 'YES' }",
+    );
+    if (!'${running.stdout}'.contains('YES')) {
+      _info('Запускаю Warframe...');
+      await Process.start(wfPaths.launcher, const [], mode: ProcessStartMode.detached);
+    } else {
+      _info('Warframe уже запущен — включаю контроль туннеля.');
+    }
+    _sessionStart = DateTime.now();
+    _watchdogTimer?.cancel();
+    var seenGame = '${running.stdout}'.contains('YES');
+    var ticks = 0;
+    _watchdogTimer = Timer.periodic(const Duration(seconds: 5), (timer) async {
+      if (_watchdogBusy) return;
+      _watchdogBusy = true;
+      try {
+        ticks++;
+        final chk = await _runPs(
+          r"$g = Get-Process -Name 'Warframe.x64' -ErrorAction SilentlyContinue; $l = Get-Process -Name 'Launcher' -ErrorAction SilentlyContinue; if ($g) { 'GAME' } elseif ($l) { 'LAUNCH' } else { 'NONE' }",
+        );
+        final state = '${chk.stdout}'.trim();
+        if (state == 'GAME') {
+          seenGame = true;
+          if (ticks % 12 == 0) {
+            final ip = (await _resolveIpv4('content.warframe.com')).firstOrNull ?? '23.216.134.9';
+            final cdn = await _testHttp(
+              'https://content.warframe.com/dynamic/worldState.php',
+              timeoutSec: 5,
+              resolveArg: 'content.warframe.com:443:$ip',
+            );
+            if (!cdn.ok) {
+              _warn('CDN отвалился — переподключаю wf_split...');
+              await startBypass(mode: _watchdogMode);
+            }
+          }
+        } else if (seenGame || (state == 'NONE' && DateTime.now().difference(_sessionStart!).inSeconds > 25)) {
+          timer.cancel();
+          _info('Warframe закрыт — отключаю wf_split.');
+          await stopTunnel();
+        }
+      } finally {
+        _watchdogBusy = false;
+      }
+    });
+  }
+
+  void cancelWatchdog() {
+    _watchdogTimer?.cancel();
+    _watchdogTimer = null;
+  }
+
+  Future<void> createDesktopShortcut() async {
+    final exe = Platform.resolvedExecutable;
+    final workDir = File(exe).parent.path;
+    final wfPaths = AppPaths.findWarframeExecutables();
+    final icon = File(wfPaths.launcher).existsSync() ? '${wfPaths.launcher},0' : '$exe,0';
+    await _runPs('''
+\$ws = New-Object -ComObject WScript.Shell
+\$sc = \$ws.CreateShortcut('${AppPaths.bypassShortcut.replaceAll("'", "''")}')
+\$sc.TargetPath = '${exe.replaceAll("'", "''")}'
+\$sc.WorkingDirectory = '${workDir.replaceAll("'", "''")}'
+\$sc.IconLocation = '${icon.replaceAll("'", "''")}'
+\$sc.Description = 'wf_bypass ${AppConstants.version}'
+\$sc.Save()
+''');
+    _ok('Ярлык создан: ${AppPaths.bypassShortcut}');
+  }
+
+  static String formatBytes(int bytes) {
+    if (bytes >= 1048576) return '${(bytes / 1048576).toStringAsFixed(2)} MB';
+    if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '$bytes B';
+  }
+}
