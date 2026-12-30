@@ -3,9 +3,12 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
 #include <shellapi.h>
 
 #include <memory>
+#include <string>
 
 #include "win32_window.h"
 
@@ -28,19 +31,31 @@ class FlutterWindow : public Win32Window {
   void RemoveTrayIcon();
   void ShowFromTray();
   void ShowTrayMenu();
+  void SetupMethodChannel();
+  void CloseDiscordPipe();
+  std::string UpdateDiscordRpc(const std::string& client_id,
+                               const std::string& details,
+                               const std::string& state,
+                               int64_t start_ts);
 
   // The project to run.
   flutter::DartProject project_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
 
   NOTIFYICONDATAW tray_icon_{};
   bool tray_added_ = false;
   bool exiting_ = false;
+  bool minimize_to_tray_ = true;
   bool shown_tray_tip_ = false;
   UINT taskbar_created_msg_ = 0;
   UINT restore_window_msg_ = 0;
+
+  HANDLE discord_pipe_ = INVALID_HANDLE_VALUE;
+  std::string discord_client_id_;
+  uint64_t discord_nonce_ = 1;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

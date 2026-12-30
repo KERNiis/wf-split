@@ -1,24 +1,32 @@
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
+import '../models/settings.dart';
 
 class AppColors {
-  // Warm obsidian + antique Orokin champagne-gold palette sampled from emblem.
+  // Warm obsidian + customizable accent palette (defaults to Orokin champagne-gold).
   static const bg = Color(0xFF0C0B09);
   static const sidebar = Color(0xFF110F0C);
   static const surface = Color(0xFF161410);
   static const surfaceHover = Color(0xFF1F1C16);
   static const border = Color(0xFF2D281F);
-  static const borderAccent = Color(0xFF4A402D);
-  static const accent = Color(0xFFD8C69A);
-  static const accentHover = Color(0xFFE6D6AE);
-  static const accentMuted = Color(0xFF968666);
+  static Color borderAccent = const Color(0xFF4A402D);
+  static Color accent = const Color(0xFFD8C69A);
+  static Color accentHover = const Color(0xFFE6D6AE);
+  static Color accentMuted = const Color(0xFF968666);
   static const text = Color(0xFFF0EADD);
   static const textSub = Color(0xFFA69D89);
   static const textMuted = Color(0xFF7F7560);
   static const ok = Color(0xFF52C478);
   static const warn = Color(0xFFD8A944);
   static const bad = Color(0xFFDF5A52);
+
+  static void applyPreset(AccentPreset preset) {
+    accent = Color(preset.accent);
+    accentHover = Color(preset.hover);
+    accentMuted = Color(preset.muted);
+    borderAccent = Color(preset.border);
+  }
 
   static Color tone(StatusTone t) {
     switch (t) {

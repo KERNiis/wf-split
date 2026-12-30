@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import '../models/models.dart';
+import '../models/settings.dart';
 import 'paths.dart';
 import 'warp_generator.dart';
 
@@ -973,6 +974,7 @@ Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
     bool verifyLive = true,
     bool keepRunningOnSuccess = false,
     List<String>? allowedCidrs,
+    MimicProfile? preferredMimic,
   }) async {
     final awgDir = AppPaths.findAmneziaWgDir();
     final awgExe = '$awgDir\\amneziawg.exe';
@@ -1086,7 +1088,17 @@ Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
     final probeRoutes = (allowedCidrs != null && allowedCidrs.isNotEmpty)
         ? allowedCidrs
         : AppConstants.forcedCdnSubnets;
-    final matrix = WarpGenerator.buildProbeMatrix(rankedEndpoints);
+    final rawMatrix = WarpGenerator.buildProbeMatrix(rankedEndpoints);
+    final matrix = preferredMimic == null
+        ? rawMatrix
+        : [
+            (
+              profile: preferredMimic,
+              endpoint: rawMatrix.first.endpoint,
+              pingMs: rawMatrix.first.pingMs,
+            ),
+            ...rawMatrix.where((m) => m.profile != preferredMimic),
+          ].take(4).toList();
 
     // Pre-build a default STUN config so we always have a valid fallback file.
     var chosenParams = WarpGenerator.buildProfile(
@@ -1963,7 +1975,11 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
     }
   }
 
-  Future<void> launchWarframeAndWatch({required BypassMode mode}) async {
+  Future<void> launchWarframeAndWatch({
+    required BypassMode mode,
+    int launcherWaitSec = 90,
+    bool autoStopOnGameExit = true,
+  }) async {
     _watchdogMode = mode;
     final desiredModeStr = mode == BypassMode.relaysAndChat ? 'RELAYS' : 'CDN';
     final st = _loadState();
@@ -2037,7 +2053,11 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
               await startBypass(mode: _watchdogMode);
             }
           }
-        } else if (seenGame || (state == 'NONE' && DateTime.now().difference(_sessionStart!).inSeconds > 25)) {
+        } else if (autoStopOnGameExit &&
+            (seenGame ||
+                (state == 'NONE' &&
+                    DateTime.now().difference(_sessionStart!).inSeconds >
+                        launcherWaitSec))) {
           timer.cancel();
           _info('Warframe закрыт — отключаю wf_split.');
           await stopTunnel();
@@ -2075,7 +2095,7 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
     return '$bytes\u00A0B';
   }
 
-  /// Scrubs private/public WireGuard keys and user profile path for safe issue reports.
+  /// Scrubs private/public WireGuard keys, tokens, emails, and user profile path.
   static String redactText(String input, {String? userProfile}) {
     var out = input.replaceAllMapped(
       RegExp(
@@ -2083,6 +2103,14 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
         caseSensitive: false,
       ),
       (m) => '${m.group(1)}[REDACTED]',
+    );
+    out = out.replaceAllMapped(
+      RegExp(r'("(?:fcm_token|install_id)"\s*:\s*")[^"]+(")', caseSensitive: false),
+      (m) => '${m.group(1)}[REDACTED]${m.group(2)}',
+    );
+    out = out.replaceAll(
+      RegExp(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'),
+      '[EMAIL]',
     );
     final profile = userProfile ?? AppPaths.userProfile;
     if (profile.isNotEmpty) {
@@ -2097,6 +2125,156 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
       );
     }
     return out;
+  }
+
+  /// Creates a single redacted diagnostic .txt bundle on Desktop for easy sharing.
+  Future<String?> exportDiagnosticFile({
+    AppSnapshot? snap,
+    ServerScanResult? scan,
+    required List<LogEntry> logs,
+    required AppSettings settings,
+  }) async {
+    try {
+      final sysRes = await _runPs(r'''
+$os = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue)
+"OS: $($os.Caption) Build $($os.BuildNumber) ($($os.OSArchitecture))"
+$awgExe = 'C:\Program Files\AmneziaWG\amneziawg.exe'
+if (Test-Path $awgExe) { "AmneziaWG FileVersion: $((Get-Item $awgExe).VersionInfo.FileVersion)" } else { "AmneziaWG: not at default path" }
+"Services (AWG/WARP/Zapret):"
+Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(AmneziaWG|CloudflareWARP|zapret|WinDivert)' } | ForEach-Object { "  $($_.Name) = $($_.Status) ($($_.StartType))" }
+"Default IPv4 routes:"
+Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object { "  if=$($_.InterfaceAlias) nh=$($_.NextHop) rm=$($_.RouteMetric) im=$($_.InterfaceMetric)" }
+"Default IPv6 routes:"
+$r6 = @(Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue)
+if ($r6.Count -eq 0) { "  none" } else { $r6 | ForEach-Object { "  if=$($_.InterfaceAlias) nh=$($_.NextHop)" } }
+"DNS servers:"
+Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.ServerAddresses.Count -gt 0 } | ForEach-Object { "  $($_.InterfaceAlias): $($_.ServerAddresses -join ', ')" }
+"Zapret ImagePath:"
+$ip = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret' -ErrorAction SilentlyContinue).ImagePath
+if ($ip) { "  $ip" } else { "  (service not installed)" }
+"Firewall rules (WarframeBypass_*):"
+$fw = @(Get-NetFirewallRule -Name 'WarframeBypass_*' -ErrorAction SilentlyContinue)
+"  count=$($fw.Count) names=$($fw.Name -join ', ')"
+''', timeoutSec: 15);
+
+      final eeLines = <String>[];
+      final eeFile = File(AppPaths.warframeLog);
+      if (eeFile.existsSync()) {
+        try {
+          final raf = eeFile.openSync();
+          final len = raf.lengthSync();
+          const tailBytes = 131072;
+          if (len > tailBytes) raf.setPositionSync(len - tailBytes);
+          final chunk = utf8.decode(raf.readSync(len > tailBytes ? tailBytes : len), allowMalformed: true);
+          raf.closeSync();
+          final rx = RegExp(r'Strict|NAT|ERROR 10054|Address changed|test reply|UPnP|FailedToJoin|Network analysis', caseSensitive: false);
+          final matched = chunk.split(RegExp(r'\r?\n')).where(rx.hasMatch).toList();
+          eeLines.addAll(matched.length > 40 ? matched.sublist(matched.length - 40) : matched);
+        } catch (e) {
+          eeLines.add('EE.log read error: $e');
+        }
+      } else {
+        eeLines.add('EE.log not found');
+      }
+
+      final zFiles = StringBuffer();
+      if (snap != null && snap.zapret.installed) {
+        for (final rel in const [
+          r'utils\game_filter.enabled',
+          r'lists\ipset-exclude-user.txt',
+          r'lists\list-exclude-user.txt',
+        ]) {
+          final f = File('${snap.zapret.dir}\\$rel');
+          zFiles.writeln('  [$rel]');
+          if (f.existsSync()) {
+            zFiles.writeln(f.readAsStringSync().trim());
+          } else {
+            zFiles.writeln('  (missing)');
+          }
+        }
+      }
+
+      final now = DateTime.now();
+      String two(int n) => n.toString().padLeft(2, '0');
+      final stamp =
+          '${now.year}${two(now.month)}${two(now.day)}-${two(now.hour)}${two(now.minute)}${two(now.second)}';
+      final outPath = '${AppPaths.desktopDir}\\wf-split-diag-$stamp.txt';
+
+      final sb = StringBuffer()
+        ..writeln('=== wf-split ${AppConstants.version} diagnostic bundle ===')
+        ..writeln('Generated: ${now.toIso8601String()}')
+        ..writeln('')
+        ..writeln('=== SYSTEM ===')
+        ..writeln('${sysRes.stdout}'.trim())
+        ..writeln('');
+
+      if (snap != null) {
+        sb
+          ..writeln('=== SNAPSHOT ===')
+          ..writeln('Split-tunnel: ${snap.tunnel.running ? 'ON' : 'OFF'} cfg=${snap.tunnel.configName} mode=${snap.tunnel.mode} hs=${snap.tunnel.handshakeText} rx=${snap.tunnel.rxBytes} tx=${snap.tunnel.txBytes}')
+          ..writeln('Routes: ${snap.tunnel.routes.join(', ')}')
+          ..writeln('Other AWG: ${snap.tunnel.otherTunnels.join(', ')}')
+          ..writeln('WARP full: ${snap.warpFullConnected} (${snap.warpStatusText})')
+          ..writeln('Zapret: installed=${snap.zapret.installed} v2=${snap.zapret.isV2} running=${snap.zapret.running} safe=${snap.zapret.safe} ipset=${snap.zapret.ipsetStatus} backup=${snap.zapret.hasBackup}')
+          ..writeln('NAT: ${snap.nat.status} server=${snap.nat.serverBind} client=${snap.nat.clientBind} err10054=${snap.nat.errors10054} unacked=${snap.nat.unackedBinds}')
+          ..writeln('Warframe: running=${snap.warframeRunning} exe=${snap.warframeExe}')
+          ..writeln('Configs: total=${snap.configs.length} vault=${snap.vaultCount} local=${snap.localConfigsCount}')
+          ..writeln('');
+
+        if (snap.configs.isNotEmpty) {
+          sb.writeln('=== CONFIGS (NO KEYS) ===');
+          for (final c in snap.configs) {
+            sb.writeln('  ${c.name} | ${c.endpoint} | ping=${c.pingMs}ms | Jc=${c.jc} (${c.jmin}-${c.jmax}) | I1=${c.i1Label} | KA=${c.keepalive} | 3.1=${c.isAwg3} | src=${c.source}');
+          }
+          sb.writeln('');
+        }
+      }
+
+      if (zFiles.isNotEmpty) {
+        sb
+          ..writeln('=== ZAPRET FILES ===')
+          ..writeln(zFiles.toString().trim())
+          ..writeln('');
+      }
+
+      sb
+        ..writeln('=== SETTINGS ===')
+        ..writeln('accent=${settings.accentKey} tray=${settings.minimizeToTray} updates=${settings.checkUpdatesOnStart} mode=${settings.defaultBypassMode.name} wait=${settings.launcherWaitSec}s autoStop=${settings.autoStopOnGameExit} mimic=${settings.preferredMimic} rpc=${settings.discordRpcEnabled} clientId=${settings.discordClientId.isEmpty ? 'empty' : 'set'}')
+        ..writeln('');
+
+      if (scan != null) {
+        sb.writeln('=== SERVER SCAN ===');
+        for (final e in scan.endpoints) {
+          sb.writeln('  ${e.target.name}: ok=${e.ok} HTTP=${e.code} ${e.ms}ms [${e.ips.join(', ')}]');
+        }
+        sb.writeln('  IRC Chat: ${scan.chat.ip}:${scan.chat.port} ok=${scan.chat.ok}');
+        for (final p in scan.pings) {
+          sb.writeln('  PING ${p.label} (${p.ip}): ok=${p.ok} ${p.ms.toStringAsFixed(1)}ms');
+        }
+        sb.writeln('');
+      }
+
+      sb
+        ..writeln('=== EE.LOG (LAST 40 NAT/NET LINES) ===')
+        ..writeln(eeLines.join('\n'))
+        ..writeln('')
+        ..writeln('=== APP LOGS (LAST 200) ===')
+        ..writeln(
+          logs
+              .skip(logs.length > 200 ? logs.length - 200 : 0)
+              .map((e) => '${e.formattedTime}  ${e.level.padRight(4)}  ${e.message}')
+              .join('\n'),
+        );
+
+      final redacted = redactText(sb.toString());
+      File(outPath).writeAsStringSync(redacted, encoding: utf8);
+      _ok('Файл диагностики сохранён (ключи и профиль скрыты): $outPath');
+      await Process.start('explorer.exe', ['/select,$outPath'], mode: ProcessStartMode.detached);
+      return outPath;
+    } catch (e) {
+      _err('Ошибка экспорта диагностики: $e');
+      return null;
+    }
   }
 
   static bool isNewerVersion(String latestTag, String currentVersion) {

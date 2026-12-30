@@ -2,8 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'models/models.dart';
+import 'models/settings.dart';
 import 'services/backend.dart';
+import 'services/native_bridge.dart';
 import 'services/paths.dart';
+import 'services/warp_generator.dart';
 import 'widgets/components.dart';
 
 void main(List<String> args) {
@@ -11,10 +14,36 @@ void main(List<String> args) {
   runApp(WfBypassApp(initialArgs: args));
 }
 
-class WfBypassApp extends StatelessWidget {
+class WfBypassApp extends StatefulWidget {
   const WfBypassApp({super.key, this.initialArgs = const []});
 
   final List<String> initialArgs;
+
+  @override
+  State<WfBypassApp> createState() => _WfBypassAppState();
+}
+
+class _WfBypassAppState extends State<WfBypassApp> {
+  late AppSettings _settings;
+
+  @override
+  void initState() {
+    super.initState();
+    _settings = AppSettings.loadFromFile(AppPaths.settingsFile);
+    AppColors.applyPreset(AccentPreset.byKey(_settings.accentKey));
+    NativeBridge.setMinimizeToTray(_settings.minimizeToTray);
+  }
+
+  void _updateSettings(AppSettings next) {
+    setState(() {
+      _settings = next;
+      AppColors.applyPreset(AccentPreset.byKey(next.accentKey));
+    });
+    try {
+      next.saveToFile(AppPaths.settingsFile);
+    } catch (_) {}
+    NativeBridge.setMinimizeToTray(next.minimizeToTray);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -25,7 +54,7 @@ class WfBypassApp extends StatelessWidget {
         brightness: Brightness.dark,
         scaffoldBackgroundColor: AppColors.bg,
         fontFamily: AppFonts.body,
-        colorScheme: const ColorScheme.dark(
+        colorScheme: ColorScheme.dark(
           surface: AppColors.surface,
           primary: AppColors.accent,
           onPrimary: AppColors.bg,
@@ -38,15 +67,26 @@ class WfBypassApp extends StatelessWidget {
           radius: const Radius.circular(99),
         ),
       ),
-      home: HomeScreen(initialArgs: initialArgs),
+      home: HomeScreen(
+        initialArgs: widget.initialArgs,
+        settings: _settings,
+        onSettingsChanged: _updateSettings,
+      ),
     );
   }
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, this.initialArgs = const []});
+  const HomeScreen({
+    super.key,
+    this.initialArgs = const [],
+    required this.settings,
+    required this.onSettingsChanged,
+  });
 
   final List<String> initialArgs;
+  final AppSettings settings;
+  final ValueChanged<AppSettings> onSettingsChanged;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -56,42 +96,54 @@ class _HomeScreenState extends State<HomeScreen> {
   late final BypassBackend _backend;
   final List<LogEntry> _logs = [];
   final ScrollController _logCtrl = ScrollController();
+  late final TextEditingController _discordIdCtrl;
+  final int _sessionStartUnix = DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
   NavSection _section = NavSection.overview;
   AppSnapshot? _snap;
   ServerScanResult? _scan;
   ({String tag, String url})? _updateInfo;
+  String _discordStatus = 'выключено';
   bool _busy = false;
   bool _scanning = false;
   bool _refreshing = false;
   bool _autoArgHandled = false;
   String _busyTask = '';
 
+  AppSettings get _settings => widget.settings;
+
   @override
   void initState() {
     super.initState();
     _backend = BypassBackend(onLog: _appendLog);
+    _discordIdCtrl = TextEditingController(text: _settings.discordClientId);
     _init();
   }
 
   Future<void> _init() async {
     await _refresh();
-    // Silent non-blocking GitHub update check.
-    _backend.checkLatestRelease().then((info) {
-      if (mounted && info != null) {
-        setState(() => _updateInfo = info);
-      }
-    });
+    await _syncDiscordRpc();
+    if (_settings.checkUpdatesOnStart) {
+      _backend.checkLatestRelease().then((info) {
+        if (mounted && info != null) {
+          setState(() => _updateInfo = info);
+        }
+      });
+    }
     if (!_autoArgHandled && widget.initialArgs.isNotEmpty) {
       _autoArgHandled = true;
       final flags = widget.initialArgs.map((e) => e.toLowerCase()).toSet();
       if (flags.contains('--play')) {
         final mode = flags.contains('--relays')
             ? BypassMode.relaysAndChat
-            : BypassMode.cdnOnly;
+            : _settings.defaultBypassMode;
         await _runAction(
           'Launch',
-          () => _backend.launchWarframeAndWatch(mode: mode),
+          () => _backend.launchWarframeAndWatch(
+            mode: mode,
+            launcherWaitSec: _settings.launcherWaitSec,
+            autoStopOnGameExit: _settings.autoStopOnGameExit,
+          ),
         );
       } else if (flags.contains('--relays')) {
         await _runAction(
@@ -107,9 +159,63 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Future<void> _syncDiscordRpc() async {
+    if (!_settings.discordRpcEnabled) {
+      await NativeBridge.clearDiscordRpc();
+      if (mounted) setState(() => _discordStatus = 'выключено');
+      return;
+    }
+    if (_settings.discordClientId.trim().isEmpty) {
+      await NativeBridge.clearDiscordRpc();
+      if (mounted) setState(() => _discordStatus = 'не указан Client ID');
+      return;
+    }
+    final s = _snap;
+    final details = s?.warframeRunning == true
+        ? 'В Warframe'
+        : 'wf-split ${AppConstants.version}';
+    final modeText = s?.tunnel.mode == 'RELAYS' ? 'CDN + релеи' : 'CDN';
+    final natText = (s != null && s.nat.status != 'UNKNOWN')
+        ? ' · NAT ${s.nat.status}'
+        : '';
+    final state = s?.tunnel.running == true
+        ? 'wf_split: ON ($modeText)$natText'
+        : 'wf_split: OFF';
+    final status = await NativeBridge.updateDiscordRpc(
+      clientId: _settings.discordClientId,
+      details: details,
+      state: state,
+      startTimestamp: _sessionStartUnix,
+    );
+    final label = switch (status) {
+      'ok' => 'подключено',
+      'no_discord' => 'Discord не найден',
+      'no_client_id' => 'не указан Client ID',
+      _ => 'ошибка IPC',
+    };
+    if (mounted) setState(() => _discordStatus = label);
+  }
+
+  MimicProfile? _selectedMimic() => switch (_settings.preferredMimic) {
+        'stun' => MimicProfile.stun,
+        'quic' => MimicProfile.quic,
+        'sip' => MimicProfile.sip,
+        'dns' => MimicProfile.dns,
+        _ => null,
+      };
+
+  void _applySettings(AppSettings next, {bool syncRpc = false}) {
+    widget.onSettingsChanged(next);
+    if (syncRpc) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncDiscordRpc());
+    }
+  }
+
   @override
   void dispose() {
     _backend.cancelWatchdog();
+    NativeBridge.clearDiscordRpc();
+    _discordIdCtrl.dispose();
     _logCtrl.dispose();
     super.dispose();
   }
@@ -160,6 +266,7 @@ class _HomeScreenState extends State<HomeScreen> {
         });
       }
       await _refresh();
+      await _syncDiscordRpc();
     }
   }
 
@@ -308,6 +415,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _navItem(NavSection.configs, Icons.vpn_key_outlined, 'Конфиги'),
           _navItem(NavSection.zapret, Icons.shield_outlined, 'Zapret'),
           _navItem(NavSection.log, Icons.terminal_rounded, 'Лог'),
+          _navItem(NavSection.settings, Icons.settings_outlined, 'Настройки'),
           const Spacer(),
           if (_updateInfo != null) ...[
             Padding(
@@ -327,13 +435,13 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     child: Row(
                       children: [
-                        const Icon(Icons.upgrade_rounded, size: 14, color: AppColors.accent),
+                        Icon(Icons.upgrade_rounded, size: 14, color: AppColors.accent),
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
                             'Доступна ${_updateInfo!.tag}',
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w500,
                               color: AppColors.accent,
@@ -423,6 +531,7 @@ class _HomeScreenState extends State<HomeScreen> {
       NavSection.configs => 'Конфиги WARP / AWG',
       NavSection.zapret => 'Zapret и брандмауэр',
       NavSection.log => 'Лог',
+      NavSection.settings => 'Настройки',
     };
     return Container(
       height: 60,
@@ -441,7 +550,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           if (_busy && _busyTask.isNotEmpty) ...[
             const SizedBox(width: 14),
-            const SizedBox(
+            SizedBox(
               width: 12,
               height: 12,
               child: CircularProgressIndicator(strokeWidth: 1.5, color: AppColors.accent),
@@ -479,7 +588,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildCurrentView() {
     final snap = _snap;
     if (snap == null) {
-      return const Center(
+      return Center(
         child: SizedBox(
           width: 20,
           height: 20,
@@ -493,6 +602,7 @@ class _HomeScreenState extends State<HomeScreen> {
       NavSection.configs => _buildConfigs(snap),
       NavSection.zapret => _buildZapret(snap),
       NavSection.log => _buildLogView(),
+      NavSection.settings => _buildSettings(),
     };
   }
 
@@ -649,7 +759,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   : () => _runAction(
                         'Launch',
                         () => _backend.launchWarframeAndWatch(
-                          mode: BypassMode.cdnOnly,
+                          mode: _settings.defaultBypassMode,
+                          launcherWaitSec: _settings.launcherWaitSec,
+                          autoStopOnGameExit: _settings.autoStopOnGameExit,
                         ),
                       ),
             ),
@@ -980,7 +1092,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   ? null
                   : () => _runAction(
                         'WARP',
-                        () => _backend.generateAutoWarpConfig(saveToLocalFolder: false),
+                        () => _backend.generateAutoWarpConfig(
+                          saveToLocalFolder: _settings.saveGeneratedToLocal,
+                          preferredMimic: _selectedMimic(),
+                        ),
                       ),
             ),
             FlatButton(
@@ -1060,7 +1175,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                             border: Border.all(color: AppColors.borderAccent),
                                             borderRadius: BorderRadius.circular(8),
                                           ),
-                                          child: const Text(
+                                          child: Text(
                                             '3.1',
                                             style: TextStyle(
                                               fontFamily: 'Consolas',
@@ -1273,6 +1388,24 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const Spacer(),
             FlatButton(
+              label: 'Сохранить диагностику (.txt)',
+              primary: true,
+              icon: Icons.file_download_outlined,
+              busy: _busy && _busyTask == 'Diag',
+              onPressed: _busy
+                  ? null
+                  : () => _runAction(
+                        'Diag',
+                        () => _backend.exportDiagnosticFile(
+                          snap: _snap,
+                          scan: _scan,
+                          logs: _logs,
+                          settings: _settings,
+                        ),
+                      ),
+            ),
+            const SizedBox(width: 8),
+            FlatButton(
               label: 'Экспорт отчёта',
               icon: Icons.summarize_outlined,
               onPressed: () {
@@ -1347,6 +1480,328 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildSettings() {
+    final s = _settings;
+    return ListView(
+      children: [
+        FlatPanel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SectionLabel('Интерфейс'),
+              const SizedBox(height: 12),
+              const Text(
+                'Акцент оформления',
+                style: TextStyle(fontSize: 12.5, color: AppColors.textSub),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final preset in AccentPreset.all)
+                    _choiceChip(
+                      label: preset.label,
+                      selected: s.accentKey == preset.key,
+                      swatch: Color(preset.accent),
+                      onTap: () => _applySettings(s.copyWith(accentKey: preset.key)),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              _toggleRow(
+                title: 'Сворачивать в трей при закрытии',
+                sub: 'Крестик (X) прячет окно вместо полного выхода.',
+                value: s.minimizeToTray,
+                onChanged: (v) => _applySettings(s.copyWith(minimizeToTray: v)),
+              ),
+              const SizedBox(height: 8),
+              _toggleRow(
+                title: 'Проверять обновления при старте',
+                sub: 'Тихий запрос к GitHub Releases API.',
+                value: s.checkUpdatesOnStart,
+                onChanged: (v) =>
+                    _applySettings(s.copyWith(checkUpdatesOnStart: v)),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        FlatPanel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SectionLabel('Утилита'),
+              const SizedBox(height: 12),
+              const Text(
+                'Режим для «Обход + Warframe»',
+                style: TextStyle(fontSize: 12.5, color: AppColors.textSub),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  _choiceChip(
+                    label: 'Только CDN (OPEN NAT)',
+                    selected: s.defaultBypassMode == BypassMode.cdnOnly,
+                    onTap: () => _applySettings(
+                      s.copyWith(defaultBypassMode: BypassMode.cdnOnly),
+                    ),
+                  ),
+                  _choiceChip(
+                    label: 'CDN + релеи и чат',
+                    selected: s.defaultBypassMode == BypassMode.relaysAndChat,
+                    onTap: () => _applySettings(
+                      s.copyWith(defaultBypassMode: BypassMode.relaysAndChat),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Ожидание старта лаунчера (Steam / WF): ${s.launcherWaitSec} сек',
+                      style: const TextStyle(fontSize: 12.5, color: AppColors.text),
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                value: s.launcherWaitSec.toDouble(),
+                min: 25,
+                max: 180,
+                divisions: 31,
+                activeColor: AppColors.accent,
+                inactiveColor: AppColors.border,
+                onChanged: (v) =>
+                    _applySettings(s.copyWith(launcherWaitSec: v.round())),
+              ),
+              _toggleRow(
+                title: 'Останавливать wf_split при выходе из игры',
+                sub: 'После закрытия Warframe туннель выключается автоматически.',
+                value: s.autoStopOnGameExit,
+                onChanged: (v) =>
+                    _applySettings(s.copyWith(autoStopOnGameExit: v)),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Профиль автогенерации I1',
+                style: TextStyle(fontSize: 12.5, color: AppColors.textSub),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final m in const [
+                    ('auto', 'Автоподбор'),
+                    ('stun', 'STUN'),
+                    ('quic', 'QUIC'),
+                    ('sip', 'SIP'),
+                    ('dns', 'DNS'),
+                  ])
+                    _choiceChip(
+                      label: m.$2,
+                      selected: s.preferredMimic == m.$1,
+                      onTap: () =>
+                          _applySettings(s.copyWith(preferredMimic: m.$1)),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _toggleRow(
+                title: 'Сохранять копию сгенерированного конфига в configs\\',
+                sub: 'Основной всегда сохраняется в защищённый Vault.',
+                value: s.saveGeneratedToLocal,
+                onChanged: (v) =>
+                    _applySettings(s.copyWith(saveGeneratedToLocal: v)),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        FlatPanel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SectionLabel(
+                'Discord Rich Presence',
+                trailing: StatusDotText(
+                  text: _discordStatus,
+                  tone: switch (_discordStatus) {
+                    'подключено' => StatusTone.ok,
+                    'выключено' => StatusTone.idle,
+                    _ => StatusTone.warn,
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+              _toggleRow(
+                title: 'Включить статус в Discord',
+                sub: 'Показывает статус wf_split и Warframe через локальный Discord IPC.',
+                value: s.discordRpcEnabled,
+                onChanged: (v) =>
+                    _applySettings(s.copyWith(discordRpcEnabled: v), syncRpc: true),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _discordIdCtrl,
+                      style: const TextStyle(
+                        fontFamily: AppFonts.mono,
+                        fontSize: 12.5,
+                        color: AppColors.text,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: 'Discord Application Client ID (цифры)',
+                        hintStyle: const TextStyle(
+                          fontFamily: AppFonts.body,
+                          fontSize: 12,
+                          color: AppColors.textMuted,
+                        ),
+                        isDense: true,
+                        filled: true,
+                        fillColor: AppColors.bg,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 11,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: const BorderSide(color: AppColors.border),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: const BorderSide(color: AppColors.border),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: AppColors.accent),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FlatButton(
+                    label: 'Применить',
+                    primary: true,
+                    onPressed: () {
+                      final id = _discordIdCtrl.text.trim();
+                      _applySettings(
+                        s.copyWith(discordClientId: id),
+                        syncRpc: true,
+                      );
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  FlatButton(
+                    label: 'Портал',
+                    icon: Icons.open_in_new_rounded,
+                    onPressed: () => _backend
+                        .openUrl('https://discord.com/developers/applications'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Нужен бесплатный Client ID из Discord Developer Portal (New Application → General Information → Application ID). Без него RPC остаётся выключенным.',
+                style: TextStyle(fontSize: 11, color: AppColors.textMuted),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _toggleRow({
+    required String title,
+    required String sub,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(fontSize: 12.5, color: AppColors.text),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                sub,
+                style: const TextStyle(fontSize: 11, color: AppColors.textMuted),
+              ),
+            ],
+          ),
+        ),
+        Switch(
+          value: value,
+          activeThumbColor: AppColors.bg,
+          activeTrackColor: AppColors.accent,
+          inactiveThumbColor: AppColors.textMuted,
+          inactiveTrackColor: AppColors.bg,
+          onChanged: onChanged,
+        ),
+      ],
+    );
+  }
+
+  Widget _choiceChip({
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+    Color? swatch,
+  }) {
+    return Material(
+      color: selected ? const Color(0xFF221E17) : AppColors.bg,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected ? AppColors.accent : AppColors.border,
+              width: 1,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (swatch != null) ...[
+                Container(
+                  width: 9,
+                  height: 9,
+                  decoration: BoxDecoration(color: swatch, shape: BoxShape.circle),
+                ),
+                const SizedBox(width: 7),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                  color: selected ? AppColors.accent : AppColors.textSub,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

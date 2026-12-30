@@ -1,4 +1,4 @@
-enum NavSection { overview, servers, configs, zapret, log }
+enum NavSection { overview, servers, configs, zapret, log, settings }
 
 enum StatusTone { ok, warn, bad, idle }
 

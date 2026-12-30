@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wf_bypass/models/models.dart';
+import 'package:wf_bypass/models/settings.dart';
 import 'package:wf_bypass/services/backend.dart';
 import 'package:wf_bypass/services/warp_generator.dart';
 
@@ -14,14 +16,10 @@ void main() {
     final pkt = WarpGenerator.buildStunPacket(Random(42));
     expect(pkt.length, greaterThan(40));
     expect(pkt.length % 4, 0);
-    // Binding Request (0x0001)
     expect((pkt[0] << 8) | pkt[1], 0x0001);
-    // Message length equals payload after 20-byte header
     expect((pkt[2] << 8) | pkt[3], pkt.length - 20);
-    // Magic cookie 0x2112A442
     final cookie = (pkt[4] << 24) | (pkt[5] << 16) | (pkt[6] << 8) | pkt[7];
     expect(cookie, 0x2112A442);
-    // Trailing FINGERPRINT attribute
     final fpStart = pkt.length - 8;
     expect((pkt[fpStart] << 8) | pkt[fpStart + 1], 0x8028);
     expect((pkt[fpStart + 2] << 8) | pkt[fpStart + 3], 4);
@@ -37,9 +35,9 @@ void main() {
 
   test('QUIC Initial packet conforms to v1 framing and MTU-safe size', () {
     final pkt = WarpGenerator.buildQuicInitialPacket(Random(7));
-    expect(pkt[0] & 0xF0, 0xC0); // Long header + Fixed bit + Initial
-    expect(pkt.sublist(1, 5), [0x00, 0x00, 0x00, 0x01]); // QUIC v1
-    expect(pkt[5], 0x08); // DCID len 8
+    expect(pkt[0] & 0xF0, 0xC0);
+    expect(pkt.sublist(1, 5), [0x00, 0x00, 0x00, 0x01]);
+    expect(pkt[5], 0x08);
     expect(pkt.length, inInclusiveRange(1200, 1248));
   });
 
@@ -137,26 +135,58 @@ void main() {
       '23.216.134.0/24',
       '172.232.0.0/13',
       '2.16.56.0/24',
-      '23.216.134.0/24', // duplicate
+      '23.216.134.0/24',
     ]);
     expect(safe, ['23.216.134.0/24', '172.232.0.0/13', '2.16.56.0/24']);
   });
 
-  test('redactText hides WireGuard keys and user profile paths', () {
+  test('redactText hides WireGuard keys, tokens, emails, and user profile paths', () {
     const sample =
         'PrivateKey = abcdefghijklmnopqrstuvwxyz0123456789+/==\n'
+        '{"install_id":"abc123","fcm_token":"xyz987"} mail=user@example.com\n'
         r'Path: C:\Users\TestUser\Desktop\WarframeBypass';
     final out = BypassBackend.redactText(sample, userProfile: r'C:\Users\TestUser');
     expect(out, contains('PrivateKey = [REDACTED]'));
     expect(out, isNot(contains('abcdefghijklmnopqrstuvwxyz')));
+    expect(out, isNot(contains('abc123')));
+    expect(out, isNot(contains('xyz987')));
+    expect(out, isNot(contains('user@example.com')));
+    expect(out, contains('[EMAIL]'));
     expect(out, contains(r'%USERPROFILE%\Desktop\WarframeBypass'));
     expect(out, isNot(contains('TestUser')));
   });
 
   test('isNewerVersion compares semver tags cleanly', () {
-    expect(BypassBackend.isNewerVersion('v1.0.2', '1.0.1'), isTrue);
+    expect(BypassBackend.isNewerVersion('v1.1.0', '1.0.1'), isTrue);
     expect(BypassBackend.isNewerVersion('v1.1', '1.0.9'), isTrue);
-    expect(BypassBackend.isNewerVersion('v1.0.1', '1.0.1'), isFalse);
-    expect(BypassBackend.isNewerVersion('v1.0', '1.0.1'), isFalse);
+    expect(BypassBackend.isNewerVersion('v1.1', '1.1'), isFalse);
+    expect(BypassBackend.isNewerVersion('v1.0.1', '1.1'), isFalse);
+  });
+
+  test('AppSettings serializes and clamps cleanly', () {
+    const src = AppSettings(
+      accentKey: 'teal',
+      minimizeToTray: false,
+      checkUpdatesOnStart: false,
+      defaultBypassMode: BypassMode.relaysAndChat,
+      launcherWaitSec: 120,
+      autoStopOnGameExit: false,
+      preferredMimic: 'quic',
+      saveGeneratedToLocal: true,
+      discordRpcEnabled: true,
+      discordClientId: '1234567890',
+    );
+    final restored = AppSettings.fromJson(src.toJson());
+    expect(restored.accentKey, 'teal');
+    expect(restored.minimizeToTray, isFalse);
+    expect(restored.defaultBypassMode, BypassMode.relaysAndChat);
+    expect(restored.launcherWaitSec, 120);
+    expect(restored.preferredMimic, 'quic');
+    expect(restored.discordRpcEnabled, isTrue);
+    expect(restored.discordClientId, '1234567890');
+
+    final clamped = AppSettings.fromJson({'launcherWaitSec': 5, 'accentKey': 'nope'});
+    expect(clamped.launcherWaitSec, 25);
+    expect(clamped.accentKey, 'gold');
   });
 }

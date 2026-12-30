@@ -1,5 +1,7 @@
 #include "flutter_window.h"
 
+#include <cstdint>
+#include <cstdio>
 #include <dwmapi.h>
 #include <optional>
 #include <string>
@@ -35,6 +37,77 @@ void StopSplitTunnelOnExit() {
       L"/uninstalltunnelservice wf_split",
       2200);
 }
+
+std::string EscapeJson(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+bool WriteDiscordFrame(HANDLE pipe, uint32_t opcode, const std::string& json) {
+  uint32_t header[2] = {opcode, static_cast<uint32_t>(json.size())};
+  DWORD written = 0;
+  if (!::WriteFile(pipe, header, sizeof(header), &written, nullptr) ||
+      written != sizeof(header)) {
+    return false;
+  }
+  if (!json.empty()) {
+    if (!::WriteFile(pipe, json.data(), static_cast<DWORD>(json.size()),
+                     &written, nullptr) ||
+        written != json.size()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void DrainDiscordPipe(HANDLE pipe) {
+  DWORD avail = 0;
+  if (::PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr) &&
+      avail > 0) {
+    char buf[1024];
+    DWORD read = 0;
+    while (avail > 0) {
+      DWORD to_read = avail < sizeof(buf) ? avail : sizeof(buf);
+      if (!::ReadFile(pipe, buf, to_read, &read, nullptr) || read == 0) break;
+      avail = avail > read ? avail - read : 0;
+    }
+  }
+}
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -56,7 +129,7 @@ void FlutterWindow::AddTrayIcon() {
   tray_icon_.hIcon = static_cast<HICON>(::LoadImageW(
       ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
       ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON), 0));
-  wcscpy_s(tray_icon_.szTip, L"wf-split 1.0.1");
+  wcscpy_s(tray_icon_.szTip, L"wf-split 1.1");
 
   if (::Shell_NotifyIconW(NIM_ADD, &tray_icon_)) {
     tray_added_ = true;
@@ -107,6 +180,135 @@ void FlutterWindow::ShowTrayMenu() {
   ::DestroyMenu(menu);
 }
 
+void FlutterWindow::CloseDiscordPipe() {
+  if (discord_pipe_ != INVALID_HANDLE_VALUE) {
+    ::CloseHandle(discord_pipe_);
+    discord_pipe_ = INVALID_HANDLE_VALUE;
+  }
+  discord_client_id_.clear();
+}
+
+std::string FlutterWindow::UpdateDiscordRpc(const std::string& client_id,
+                                            const std::string& details,
+                                            const std::string& state,
+                                            int64_t start_ts) {
+  if (client_id.empty()) {
+    CloseDiscordPipe();
+    return "no_client_id";
+  }
+  if (discord_pipe_ != INVALID_HANDLE_VALUE &&
+      discord_client_id_ != client_id) {
+    CloseDiscordPipe();
+  }
+  if (discord_pipe_ == INVALID_HANDLE_VALUE) {
+    for (int i = 0; i < 10; ++i) {
+      std::wstring pipe_name = L"\\\\.\\pipe\\discord-ipc-" + std::to_wstring(i);
+      HANDLE h = ::CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               0, nullptr, OPEN_EXISTING, 0, nullptr);
+      if (h != INVALID_HANDLE_VALUE) {
+        discord_pipe_ = h;
+        break;
+      }
+    }
+    if (discord_pipe_ == INVALID_HANDLE_VALUE) {
+      return "no_discord";
+    }
+    std::string hs =
+        "{\"v\":1,\"client_id\":\"" + EscapeJson(client_id) + "\"}";
+    if (!WriteDiscordFrame(discord_pipe_, 0, hs)) {
+      CloseDiscordPipe();
+      return "error";
+    }
+    discord_client_id_ = client_id;
+    ::Sleep(80);
+    DrainDiscordPipe(discord_pipe_);
+  } else {
+    DrainDiscordPipe(discord_pipe_);
+  }
+
+  std::string activity = "{";
+  activity += "\"details\":\"" + EscapeJson(details) + "\",";
+  activity += "\"state\":\"" + EscapeJson(state) + "\"";
+  if (start_ts > 0) {
+    activity += ",\"timestamps\":{\"start\":" + std::to_string(start_ts) + "}";
+  }
+  activity += "}";
+
+  std::string payload =
+      "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" +
+      std::to_string(::GetCurrentProcessId()) + ",\"activity\":" + activity +
+      "},\"nonce\":\"" + std::to_string(discord_nonce_++) + "\"}";
+
+  if (!WriteDiscordFrame(discord_pipe_, 1, payload)) {
+    CloseDiscordPipe();
+    return "error";
+  }
+  return "ok";
+}
+
+void FlutterWindow::SetupMethodChannel() {
+  channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "wf_split/native",
+      &flutter::StandardMethodCodec::GetInstance());
+
+  channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        const auto* args =
+            std::get_if<flutter::EncodableMap>(call.arguments());
+        if (call.method_name() == "setMinimizeToTray") {
+          if (args) {
+            auto it = args->find(flutter::EncodableValue("enabled"));
+            if (it != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it->second)) {
+                minimize_to_tray_ = *b;
+              }
+            }
+          }
+          result->Success();
+          return;
+        }
+        if (call.method_name() == "discordRpcClear") {
+          CloseDiscordPipe();
+          result->Success();
+          return;
+        }
+        if (call.method_name() == "discordRpcUpdate") {
+          std::string client_id, details, state;
+          int64_t start_ts = 0;
+          if (args) {
+            auto read_str = [&](const char* key) -> std::string {
+              auto it = args->find(flutter::EncodableValue(key));
+              if (it != args->end()) {
+                if (const auto* s = std::get_if<std::string>(&it->second)) {
+                  return *s;
+                }
+              }
+              return "";
+            };
+            client_id = read_str("clientId");
+            details = read_str("details");
+            state = read_str("state");
+            auto ts_it = args->find(flutter::EncodableValue("startTimestamp"));
+            if (ts_it != args->end()) {
+              if (const auto* i32 = std::get_if<int32_t>(&ts_it->second)) {
+                start_ts = *i32;
+              } else if (const auto* i64 =
+                             std::get_if<int64_t>(&ts_it->second)) {
+                start_ts = *i64;
+              }
+            }
+          }
+          std::string status =
+              UpdateDiscordRpc(client_id, details, state, start_ts);
+          result->Success(flutter::EncodableValue(status));
+          return;
+        }
+        result->NotImplemented();
+      });
+}
+
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
@@ -137,6 +339,7 @@ bool FlutterWindow::OnCreate() {
 
   taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
   restore_window_msg_ = ::RegisterWindowMessageW(L"wf_split_restore_window_msg");
+  SetupMethodChannel();
   AddTrayIcon();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -152,7 +355,9 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  CloseDiscordPipe();
   RemoveTrayIcon();
+  channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -204,6 +409,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   if (message == WM_CLOSE && !exiting_) {
+    if (!minimize_to_tray_) {
+      exiting_ = true;
+      CloseDiscordPipe();
+      RemoveTrayIcon();
+      StopSplitTunnelOnExit();
+      ::DestroyWindow(hwnd);
+      return 0;
+    }
     AddTrayIcon();
     ::ShowWindow(hwnd, SW_HIDE);
     if (!shown_tray_tip_ && tray_added_) {
