@@ -29,6 +29,10 @@
 - Автоматически чинит конфликты **`Zapret`** (исключает порты и подсети в `game_filter.enabled`, `ipset-exclude-user.txt`, `list-exclude-user.txt` и `ImagePath` службы `zapret`).
 - Сам генерирует личный **WARP / AmneziaWG** конфиг (профили `STUN` с RFC 5389 `FINGERPRINT`, `QUIC Initial`, `SIP INVITE`, `DNS`), подбирает самый быстрый эндпоинт и **проверяет его вживую** на `content.warframe.com`.
 - Поддерживает **Steam** (`steam://rungameid/230410`, парсинг `libraryfolders.vdf`) и **Standalone** версии Warframe.
+- Сворачивается в **трей** (не дублируется при повторном запуске), поддерживает тихий запуск через `--play` / `--cdn` / `--relays`.
+- **Встроенная защита сети:** блокирует запуск поверх другого туннеля AmneziaWG, проверяет базовый интернет, режет опасные маршруты (`0.0.0.0/0`, `::/0`, LAN), держит `wf_split` в режиме `Manual` и гасит при полном выходе из трея.
+- Вкладка **Лог → Экспорт отчёта** копирует диагностику без ключей и пути профиля (удобно для Issues).
+- Тихая проверка новых релизов на GitHub (без спама, если стоит актуальная версия).
 
 ---
 
@@ -48,8 +52,13 @@
 
 1. Установите [**AmneziaWG**](https://github.com/amnezia-vpn/amneziawg-windows-client/releases/latest) (рекомендуется `3.1+`).
 2. *(Если используете для Discord/YouTube)* — [**Zapret**](https://github.com/Flowseal/zapret-discord-youtube/releases/latest).
-3. Скачайте свежий `wf-split-1.0-win64.zip` из [**Releases**](https://github.com/KERNiis/wf-split/releases/latest), распакуйте и запустите `wf_bypass.exe` (от имени администратора).
-4. Нажмите **«Запустить Warframe»** или **«Включить (CDN)»** — если своих `.conf` нет, `wf-split` сам сгенерирует и проверит личный WARP-конфиг.
+3. Скачайте свежий `wf-split-v1.0.1-win64.zip` из [**Releases**](https://github.com/KERNiis/wf-split/releases/latest), распакуйте и запустите `wf_bypass.exe` (от имени администратора).
+4. Нажмите **«Обход + Warframe»** — если своих `.conf` нет, `wf-split` сам сгенерирует и проверит личный WARP-конфиг, поднимет `wf_split` и откроет игру.
+
+**CLI-аргументы** (удобно для ярлыков):
+- `wf_bypass.exe --play` — сразу включить `wf_split` (CDN) и запустить Warframe.
+- `wf_bypass.exe --play --relays` — то же в режиме `CDN + релеи и чат`.
+- `wf_bypass.exe --cdn` — только поднять туннель без запуска игры.
 
 > **Один ключ = одно устройство.** Никому не передавайте свои `.conf` файлы — на каждом ПК `wf-split` создаёт собственный конфиг автоматически.
 
@@ -72,7 +81,7 @@ flutter build windows --release
 ## Вопросы и безопасность
 
 - **Зачем нужны права администратора (UAC)?** Они требуются для управления службой `AmneziaWGTunnel$wf_split`, правил брандмауэра Windows (`WarframeBypass_*`), правки исключений `Zapret` и защиты `C:\ProgramData\WarframeBypass\wf_split.conf` ACL-правами (`SYSTEM` + `Administrators`).
-- **Можно ли откатить все изменения?** Да — вкладка **Zapret → Откатить всё** останавливает `wf_split`, удаляет правила `WarframeBypass_*` и восстанавливает `Zapret` из первого бэкапа.
+- **Можно ли откатить все изменения?** Да — вкладка **Zapret → Откатить всё** останавливает `wf_split`, удаляет правила `WarframeBypass_*` и восстанавливает файлы и исходный `ImagePath` службы `Zapret` из бэкапа.
 - **Проверка кода:** исходники полностью открыты, релизные архивы содержат хэш `SHA256` и собираются через GitHub Actions.
 
 ---

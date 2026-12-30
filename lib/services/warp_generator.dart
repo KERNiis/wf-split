@@ -278,7 +278,35 @@ class WarpGenerator {
     );
   }
 
-  /// Builds a diverse list of (profile, endpoint) attempts to survive ISP DPI/port drops.
+  /// Strict safety filter for split-tunnel AllowedIPs:
+  /// blocks default routes, IPv6, LAN, loopback, and supernets broader than /13.
+  static List<String> sanitizeAllowedCidrs(Iterable<String> rawCidrs) {
+    final out = <String>[];
+    final seen = <String>{};
+    final rx = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})$');
+    for (final raw in rawCidrs) {
+      final t = raw.trim();
+      final m = rx.firstMatch(t);
+      if (m == null) continue;
+      final a = int.parse(m.group(1)!);
+      final b = int.parse(m.group(2)!);
+      final c = int.parse(m.group(3)!);
+      final d = int.parse(m.group(4)!);
+      final prefix = int.parse(m.group(5)!);
+      if (a > 255 || b > 255 || c > 255 || d > 255) continue;
+      if (prefix < 13 || prefix > 32) continue;
+      // Block loopback, unspecified, private RFC1918, link-local, multicast.
+      if (a == 0 || a == 10 || a == 127 || a >= 224) continue;
+      if (a == 192 && b == 168) continue;
+      if (a == 169 && b == 254) continue;
+      if (a == 172 && b >= 16 && b <= 31) continue;
+      final norm = '$a.$b.$c.$d/$prefix';
+      if (seen.add(norm)) out.add(norm);
+    }
+    return out;
+  }
+
+  /// Builds a compact (<=4) diverse list of (profile, endpoint) probes to limit Wintun churn.
   static List<({MimicProfile profile, String endpoint, int pingMs})>
       buildProbeMatrix(List<({String ip, int ms})> rankedEndpoints) {
     final ips = rankedEndpoints.isNotEmpty
@@ -293,7 +321,6 @@ class WarpGenerator {
 
     int msFor(int idx) => ips[idx % ips.length].ms;
 
-    // Prioritize distinct protocols AND distinct ports/IPs early.
     final matrix = <({MimicProfile profile, String endpoint, int pingMs})>[
       (profile: MimicProfile.stun, endpoint: epFor(0), pingMs: msFor(0)),
       (
@@ -302,45 +329,31 @@ class WarpGenerator {
             port: ips.length > 1 ? null : 2408),
         pingMs: msFor(ips.length > 1 ? 1 : 0),
       ),
-      (
-        profile: MimicProfile.sip,
-        endpoint: epFor(0, port: 2408),
-        pingMs: msFor(0),
-      ),
-      (
-        profile: MimicProfile.stun,
-        endpoint: epFor(ips.length > 2 ? 2 : 0,
-            port: ips.length > 2 ? null : 500),
-        pingMs: msFor(ips.length > 2 ? 2 : 0),
-      ),
-      (
-        profile: MimicProfile.quic,
-        endpoint: epFor(0, port: 500),
-        pingMs: msFor(0),
-      ),
-      (
-        profile: MimicProfile.dns,
-        endpoint: epFor(ips.length > 3 ? 3 : 0,
-            port: ips.length > 3 ? null : 1701),
-        pingMs: msFor(ips.length > 3 ? 3 : 0),
-      ),
     ];
 
-    // Prefer an 8.x WARP endpoint as a dedicated alternate route if present.
     final altEight = ips.where((e) => e.ip.startsWith('8.')).toList();
     if (altEight.isNotEmpty) {
       final a = altEight.first;
       final port = preferredPortsByIp[a.ip] ?? 7103;
-      final cand = (
+      matrix.add((
         profile: MimicProfile.stun,
         endpoint: '${a.ip}:$port',
         pingMs: a.ms,
-      );
-      if (!matrix.any((m) =>
-          m.endpoint == cand.endpoint && m.profile == cand.profile)) {
-        matrix.insert(2, cand);
-      }
+      ));
+    } else {
+      matrix.add((
+        profile: MimicProfile.sip,
+        endpoint: epFor(0, port: 2408),
+        pingMs: msFor(0),
+      ));
     }
+
+    matrix.add((
+      profile: altEight.isNotEmpty ? MimicProfile.sip : MimicProfile.dns,
+      endpoint: epFor(ips.length > 2 ? 2 : 0,
+          port: ips.length > 2 ? null : 500),
+      pingMs: msFor(ips.length > 2 ? 2 : 0),
+    ));
 
     return matrix;
   }

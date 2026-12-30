@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wf_bypass/services/backend.dart';
 import 'package:wf_bypass/services/warp_generator.dart';
 
 void main() {
@@ -118,7 +119,44 @@ void main() {
       (ip: '162.159.193.1', ms: 23),
       (ip: '8.34.70.5', ms: 23),
     ]);
+    expect(matrix.length, lessThanOrEqualTo(4));
     expect(matrix.map((m) => m.profile).toSet().length, greaterThanOrEqualTo(3));
     expect(matrix.any((m) => m.endpoint == '8.34.70.5:7103'), isTrue);
+  });
+
+  test('sanitizeAllowedCidrs blocks default route, LAN, IPv6, and broad ranges', () {
+    final safe = WarpGenerator.sanitizeAllowedCidrs(const [
+      '0.0.0.0/0',
+      '::/0',
+      '23.0.0.0/8',
+      '192.168.31.0/24',
+      '10.0.0.0/8',
+      '172.16.0.0/16',
+      '127.0.0.0/8',
+      '169.254.0.0/16',
+      '23.216.134.0/24',
+      '172.232.0.0/13',
+      '2.16.56.0/24',
+      '23.216.134.0/24', // duplicate
+    ]);
+    expect(safe, ['23.216.134.0/24', '172.232.0.0/13', '2.16.56.0/24']);
+  });
+
+  test('redactText hides WireGuard keys and user profile paths', () {
+    const sample =
+        'PrivateKey = abcdefghijklmnopqrstuvwxyz0123456789+/==\n'
+        r'Path: C:\Users\TestUser\Desktop\WarframeBypass';
+    final out = BypassBackend.redactText(sample, userProfile: r'C:\Users\TestUser');
+    expect(out, contains('PrivateKey = [REDACTED]'));
+    expect(out, isNot(contains('abcdefghijklmnopqrstuvwxyz')));
+    expect(out, contains(r'%USERPROFILE%\Desktop\WarframeBypass'));
+    expect(out, isNot(contains('TestUser')));
+  });
+
+  test('isNewerVersion compares semver tags cleanly', () {
+    expect(BypassBackend.isNewerVersion('v1.0.2', '1.0.1'), isTrue);
+    expect(BypassBackend.isNewerVersion('v1.1', '1.0.9'), isTrue);
+    expect(BypassBackend.isNewerVersion('v1.0.1', '1.0.1'), isFalse);
+    expect(BypassBackend.isNewerVersion('v1.0', '1.0.1'), isFalse);
   });
 }

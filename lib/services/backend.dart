@@ -835,6 +835,45 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
     return (ip: best.ip, ms: best.ms, endpoint: '${best.ip}:$port');
   }
 
+  Future<List<String>> _getOtherActiveAmneziaTunnels() async {
+    final otherRes = await _runPs(r'''
+Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -ne 'AmneziaWGTunnel$wf_split' -and $_.Status -eq 'Running' } |
+  ForEach-Object { $_.Name -replace '^AmneziaWGTunnel\$', '' }
+''');
+    return '${otherRes.stdout}'
+        .split(RegExp(r'\r?\n'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+  }
+
+  /// Stops competing AmneziaWG tunnel services cleanly so DNS/routes don't collide.
+  Future<void> stopOtherAmneziaTunnels() async {
+    final others = await _getOtherActiveAmneziaTunnels();
+    if (others.isEmpty) {
+      _info('Сторонних активных туннелей AmneziaWG нет.');
+      return;
+    }
+    for (final name in others) {
+      final safe = name.replaceAll("'", "''");
+      await _runPs(
+        "Stop-Service -Name 'AmneziaWGTunnel\$$safe' -Force -ErrorAction SilentlyContinue",
+      );
+      _ok('Остановлен сторонний туннель AmneziaWG: $name');
+    }
+    await Future.delayed(const Duration(milliseconds: 500));
+  }
+
+  Future<bool> _hasBaseInternet() async {
+    final p1 = await _pingOnce('77.88.8.8', timeoutMs: 800);
+    if (p1 != null) return true;
+    final p2 = await _pingOnce('1.1.1.1', timeoutMs: 800);
+    if (p2 != null) return true;
+    final h = await _testHttp('https://ya.ru', timeoutSec: 3);
+    return h.ok;
+  }
+
   Future<({bool ok, String code, int ms, String detail})>
       _probeTunnelConfig({
     required String awgExe,
@@ -845,10 +884,16 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
     String overrideEndpoint = '',
     bool keepIfOk = true,
   }) async {
+    final safeCidrs = WarpGenerator.sanitizeAllowedCidrs(allowedCidrs);
+    if (safeCidrs.isEmpty) {
+      return (ok: false, code: '000', ms: 0, detail: 'нет безопасных подсетей для маршрутизации');
+    }
+
     await stopTunnel(quiet: true);
+    await Future.delayed(const Duration(milliseconds: 250));
     await _buildSplitConfig(
       sourceConf: confContentPath,
-      allowedCidrs: allowedCidrs,
+      allowedCidrs: safeCidrs,
       outPath: AppPaths.splitConfPath,
       overrideEndpoint: overrideEndpoint,
     );
@@ -856,6 +901,11 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
     await Process.run(
       awgExe,
       ['/installtunnelservice', AppPaths.splitConfPath],
+    );
+    // Keep wf_split on Manual startup so a reboot can never boot into a dead tunnel.
+    await Process.run(
+      'sc.exe',
+      const ['config', AppConstants.serviceName, 'start=', 'demand'],
     );
 
     var up = false;
@@ -870,6 +920,8 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
       await Future.delayed(const Duration(milliseconds: 300));
     }
     if (!up) {
+      await stopTunnel(quiet: true);
+      await Future.delayed(const Duration(milliseconds: 350));
       return (ok: false, code: '000', ms: 0, detail: 'служба wf_split не запустилась');
     }
 
@@ -893,7 +945,10 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
       );
     }
     if (check.ok) {
-      if (!keepIfOk) await stopTunnel(quiet: true);
+      if (!keepIfOk) {
+        await stopTunnel(quiet: true);
+        await Future.delayed(const Duration(milliseconds: 350));
+      }
       return (
         ok: true,
         code: check.code,
@@ -904,6 +959,7 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
 
     final t = await _readAwgTelemetry(awgCli);
     await stopTunnel(quiet: true);
+    await Future.delayed(const Duration(milliseconds: 450));
     return (
       ok: false,
       code: check.code,
@@ -1044,61 +1100,76 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
     var verified = false;
     var chosenHttpDetail = '';
 
-    if (verifyLive) {
+    var doLiveVerify = verifyLive;
+    if (doLiveVerify) {
+      final others = await _getOtherActiveAmneziaTunnels();
+      if (others.isNotEmpty) {
+        _warn('Активен сторонний туннель (${others.join(', ')}) — пропускаю живой тест, чтобы не положить DNS.');
+        doLiveVerify = false;
+      } else if (!await _hasBaseInternet()) {
+        _warn('Нет базового интернета — пропускаю живой тест, сохраняю конфиг без проверки.');
+        doLiveVerify = false;
+      }
+    }
+
+    if (doLiveVerify) {
       final cdnIps = await _resolveIpv4('content.warframe.com');
       final cachedCdnIp = cdnIps.isNotEmpty ? cdnIps.first : '23.216.134.9';
       final resolveArg = 'content.warframe.com:443:$cachedCdnIp';
-      final liveRoutes = <String>{
+      final liveRoutes = WarpGenerator.sanitizeAllowedCidrs({
         ...probeRoutes,
-        if (_toSlash24(cachedCdnIp) case final s?) s,
-      }.toList();
+        ?_toSlash24(cachedCdnIp),
+      });
 
       final tmpPath = '${AppPaths.vaultDir}\\warp_probe.tmp';
-      for (final cand in matrix) {
-        final params = WarpGenerator.buildProfile(
-          cand.profile,
-          isAwg3: isAwg3,
-          isAwg2: isAwg2,
-          rng: rnd,
-        );
-        final confText = WarpGenerator.renderConfig(
-          privateKey: priv,
-          addressV4: v4,
-          peerPublicKey: peerPub,
-          endpoint: cand.endpoint,
-          allowedCidrs: liveRoutes,
-          params: params,
-        );
-        File(tmpPath).writeAsStringSync(confText);
-        await _lockAdminAcl(tmpPath);
-
-        _info(
-          'Автоподбор: ${cand.profile.shortName} (${params.i1Bytes}B, Jc=${params.jc}) -> ${cand.endpoint}...',
-        );
-        final probe = await _probeTunnelConfig(
-          awgExe: awgExe,
-          awgCli: awgCli,
-          confContentPath: tmpPath,
-          allowedCidrs: liveRoutes,
-          resolveArg: resolveArg,
-          keepIfOk: keepRunningOnSuccess,
-        );
-        if (probe.ok) {
-          chosenParams = params;
-          chosenEndpoint = cand.endpoint;
-          chosenPing = cand.pingMs;
-          chosenHttpDetail = probe.detail;
-          verified = true;
-          break;
-        } else {
-          _warn(
-            'Не прошло ${cand.profile.shortName} @ ${cand.endpoint}: ${probe.detail}',
-          );
-        }
-      }
       try {
-        if (File(tmpPath).existsSync()) File(tmpPath).deleteSync();
-      } catch (_) {}
+        for (final cand in matrix) {
+          final params = WarpGenerator.buildProfile(
+            cand.profile,
+            isAwg3: isAwg3,
+            isAwg2: isAwg2,
+            rng: rnd,
+          );
+          final confText = WarpGenerator.renderConfig(
+            privateKey: priv,
+            addressV4: v4,
+            peerPublicKey: peerPub,
+            endpoint: cand.endpoint,
+            allowedCidrs: liveRoutes,
+            params: params,
+          );
+          File(tmpPath).writeAsStringSync(confText);
+          await _lockAdminAcl(tmpPath);
+
+          _info(
+            'Автоподбор: ${cand.profile.shortName} (${params.i1Bytes}B, Jc=${params.jc}) -> ${cand.endpoint}...',
+          );
+          final probe = await _probeTunnelConfig(
+            awgExe: awgExe,
+            awgCli: awgCli,
+            confContentPath: tmpPath,
+            allowedCidrs: liveRoutes,
+            resolveArg: resolveArg,
+            keepIfOk: keepRunningOnSuccess,
+          );
+          if (probe.ok) {
+            chosenParams = params;
+            chosenEndpoint = cand.endpoint;
+            chosenPing = cand.pingMs;
+            chosenHttpDetail = probe.detail;
+            verified = true;
+            break;
+          } else {
+            _warn(
+              'Не прошло ${cand.profile.shortName} @ ${cand.endpoint}: ${probe.detail}',
+            );
+          }
+        }
+      } finally {
+        try {
+          if (File(tmpPath).existsSync()) File(tmpPath).deleteSync();
+        } catch (_) {}
+      }
     }
 
     final finalConf = WarpGenerator.renderConfig(
@@ -1149,7 +1220,11 @@ $hasIpv6 = (@(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorA
     var section = '';
     var hasAllowed = false;
     var hasKeepalive = false;
-    final cidrText = allowedCidrs.toSet().join(', ');
+    final safeCidrs = WarpGenerator.sanitizeAllowedCidrs(allowedCidrs);
+    if (safeCidrs.isEmpty) {
+      throw StateError('Отказ записи wf_split.conf: список безопасных подсетей пуст.');
+    }
+    final cidrText = safeCidrs.join(', ');
 
     for (final line in lines) {
       final t = line.trim();
@@ -1423,18 +1498,17 @@ Write-Output '172.232.25.131:6697'
       await Future.delayed(const Duration(seconds: 2));
     }
 
-    final otherRes = await _runPs(r'''
-Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -ne 'AmneziaWGTunnel$wf_split' -and $_.Status -eq 'Running' } |
-  ForEach-Object { $_.Name -replace '^AmneziaWGTunnel\$', '' }
-''');
-    final others = '${otherRes.stdout}'
-        .split(RegExp(r'\r?\n'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
+    final others = await _getOtherActiveAmneziaTunnels();
     if (others.isNotEmpty) {
-      _warn('Работает другой туннель AmneziaWG: ${others.join(', ')}. Выключи его в окне AmneziaWG, если это 0.0.0.0/0.');
+      _err(
+        'Остановлено ради безопасности: активен сторонний туннель AmneziaWG (${others.join(', ')}). Два туннеля сразу ломают DNS и интернет — выключи его кнопкой в баннере выше.',
+      );
+      return false;
+    }
+
+    if (!await _hasBaseInternet()) {
+      _err('Базовый интернет недоступен (77.88.8.8 / 1.1.1.1 / ya.ru). Проверь роутер/сеть перед запуском wf_split.');
+      return false;
     }
 
     await stopTunnel(quiet: true);
@@ -1469,6 +1543,15 @@ Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
         _warn('${t.name} недоступен напрямую -> добавлен в туннель.');
       }
     }
+
+    final safeAllowed = WarpGenerator.sanitizeAllowedCidrs(allowed);
+    if (safeAllowed.isEmpty) {
+      _err('Список безопасных маршрутов пуст — отмена запуска wf_split.');
+      return false;
+    }
+    allowed
+      ..clear()
+      ..addAll(safeAllowed);
 
     await ensureFirewallRules();
 
@@ -1675,6 +1758,7 @@ Get-Service -Name 'AmneziaWGTunnel$*' -ErrorAction SilentlyContinue |
       ...extraSubnets,
     }.toList();
 
+    final imgBackupFile = '${AppPaths.backupDir}\\service-imagepath.txt';
     final patchRes = await _runPs('''
 \$zSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
 if (-not \$zSvc) { Write-Output 'NOSVC'; exit 0 }
@@ -1685,12 +1769,27 @@ if (-not \$zSvc) { Write-Output 'NOSVC'; exit 0 }
 \$newImg = [regex]::Replace(\$newImg, '(--wf-udp-out=[^\\s]*?)(?:1024-65535|1024-4949,4951-4954,4956-65535)', "`\${1}$udpRange")
 \$newImg = [regex]::Replace(\$newImg, '(--filter-udp=)(?:1024-65535|1024-4949,4951-4954,4956-65535)', "`\${1}$udpRange")
 if (\$newImg -ne \$oldImg) {
+  # Sanity-check patched flags before mutating Windows service ImagePath.
+  \$okTcp = (\$oldImg -notmatch '--wf-tcp-out=') -or (\$newImg -match '--wf-tcp-out=\\S+')
+  \$okUdp = (\$oldImg -notmatch '--wf-udp-out=') -or (\$newImg -match '--wf-udp-out=\\S+')
+  if (-not \$okTcp -or -not \$okUdp -or \$newImg -match '\\\$1') {
+    Write-Output 'ABORT_SANITY'
+    exit 0
+  }
+  \$bDir = Split-Path -Parent '${imgBackupFile.replaceAll("'", "''")}'
+  if (-not (Test-Path \$bDir)) { New-Item -ItemType Directory -Force -Path \$bDir | Out-Null }
+  if (-not (Test-Path '${imgBackupFile.replaceAll("'", "''")}')) {
+    \$oldImg | Set-Content -LiteralPath '${imgBackupFile.replaceAll("'", "''")}' -Encoding UTF8 -NoNewline
+  }
   Set-ItemProperty -LiteralPath '${AppConstants.zapretSvcKey}' -Name 'ImagePath' -Value \$newImg
   Write-Output 'PATCHED'
 } else {
   Write-Output 'UNCHANGED'
 }
 ''');
+    if ('${patchRes.stdout}'.contains('ABORT_SANITY')) {
+      _warn('Патч ImagePath службы zapret отменён проверкой безопасности — служба не изменена.');
+    }
     final svcPatched = '${patchRes.stdout}'.contains('PATCHED');
 
     if (gfNeedsFix || svcPatched) {
@@ -1842,6 +1941,19 @@ Write-Output "ADDED=\$added"
           final src = File('$oldest\\${entry.key}');
           if (src.existsSync()) src.copySync(entry.value);
         }
+        final imgBackup = File('${AppPaths.backupDir}\\service-imagepath.txt');
+        if (imgBackup.existsSync()) {
+          final origImg = imgBackup.readAsStringSync().trim();
+          if (origImg.isNotEmpty) {
+            final safeImg = origImg.replaceAll("'", "''");
+            await _runPs('''
+if (Get-Service -Name 'zapret' -ErrorAction SilentlyContinue) {
+  Set-ItemProperty -LiteralPath '${AppConstants.zapretSvcKey}' -Name 'ImagePath' -Value '$safeImg'
+}
+''');
+            _ok('Восстановлен исходный ImagePath службы zapret.');
+          }
+        }
         await _runPs(r'''
 $zSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
 if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -Force -ErrorAction SilentlyContinue }
@@ -1853,8 +1965,28 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
 
   Future<void> launchWarframeAndWatch({required BypassMode mode}) async {
     _watchdogMode = mode;
-    final ok = await startBypass(mode: mode);
-    if (!ok) return;
+    final desiredModeStr = mode == BypassMode.relaysAndChat ? 'RELAYS' : 'CDN';
+    final st = _loadState();
+    final svcCheck = await _runPs(
+      r"$s = Get-Service -Name 'AmneziaWGTunnel$wf_split' -ErrorAction SilentlyContinue; if ($s -and $s.Status -eq 'Running') { 'UP' }",
+    );
+    var tunnelOk = false;
+    if ('${svcCheck.stdout}'.contains('UP') && st['Mode'] == desiredModeStr) {
+      final ip = (await _resolveIpv4('content.warframe.com')).firstOrNull ?? '23.216.134.9';
+      final cdn = await _testHttp(
+        'https://content.warframe.com/dynamic/worldState.php',
+        timeoutSec: 4,
+        resolveArg: 'content.warframe.com:443:$ip',
+      );
+      if (cdn.ok) {
+        _ok('wf_split ($desiredModeStr) уже активен и отвечает — сразу запускаю Warframe.');
+        tunnelOk = true;
+      }
+    }
+    if (!tunnelOk) {
+      final ok = await startBypass(mode: mode);
+      if (!ok) return;
+    }
     final steamPath = await _querySteamPath();
     final wfPaths = AppPaths.findWarframeExecutables(steamPath: steamPath);
     final running = await _runPs(
@@ -1941,5 +2073,70 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
     if (bytes >= 1048576) return '${(bytes / 1048576).toStringAsFixed(2)}\u00A0MB';
     if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)}\u00A0KB';
     return '$bytes\u00A0B';
+  }
+
+  /// Scrubs private/public WireGuard keys and user profile path for safe issue reports.
+  static String redactText(String input, {String? userProfile}) {
+    var out = input.replaceAllMapped(
+      RegExp(
+        r'((?:PrivateKey|PublicKey|PresharedKey)\s*=\s*)[A-Za-z0-9+/=]{20,}',
+        caseSensitive: false,
+      ),
+      (m) => '${m.group(1)}[REDACTED]',
+    );
+    final profile = userProfile ?? AppPaths.userProfile;
+    if (profile.isNotEmpty) {
+      out = out.replaceAll(
+        RegExp(RegExp.escape(profile), caseSensitive: false),
+        '%USERPROFILE%',
+      );
+      final fwd = profile.replaceAll(r'\', '/');
+      out = out.replaceAll(
+        RegExp(RegExp.escape(fwd), caseSensitive: false),
+        '%USERPROFILE%',
+      );
+    }
+    return out;
+  }
+
+  static bool isNewerVersion(String latestTag, String currentVersion) {
+    List<int> parse(String v) => v
+        .replaceFirst(RegExp(r'^v', caseSensitive: false), '')
+        .split('.')
+        .map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+        .toList();
+    final a = parse(latestTag);
+    final b = parse(currentVersion);
+    final len = a.length > b.length ? a.length : b.length;
+    for (var i = 0; i < len; i++) {
+      final av = i < a.length ? a[i] : 0;
+      final bv = i < b.length ? b[i] : 0;
+      if (av != bv) return av > bv;
+    }
+    return false;
+  }
+
+  /// Silently checks GitHub Releases API once; returns (tag, url) only if newer.
+  Future<({String tag, String url})?> checkLatestRelease() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    try {
+      final req = await client.getUrl(Uri.parse(AppConstants.githubLatestReleaseApi));
+      req.headers.set('User-Agent', 'wf-split/${AppConstants.version}');
+      req.headers.set('Accept', 'application/vnd.github+json');
+      final res = await req.close().timeout(const Duration(seconds: 5));
+      if (res.statusCode != 200) return null;
+      final body = await res.transform(utf8.decoder).join();
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      final tag = (json['tag_name'] as String?)?.trim() ?? '';
+      final url = (json['html_url'] as String?)?.trim() ?? AppConstants.githubReleasesUrl;
+      if (tag.isNotEmpty && isNewerVersion(tag, AppConstants.version)) {
+        return (tag: tag, url: url);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
   }
 }

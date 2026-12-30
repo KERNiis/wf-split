@@ -3,10 +3,15 @@ import 'dart:io';
 import '../models/models.dart';
 
 class AppConstants {
-  static const version = '1.0';
+  static const version = '1.0.1';
   static const tunnelName = 'wf_split';
   static const serviceName = r'AmneziaWGTunnel$wf_split';
   static const zapretSvcKey = r'HKLM:\SYSTEM\CurrentControlSet\Services\zapret';
+
+  static const githubReleasesUrl =
+      'https://github.com/KERNiis/wf-split/releases/latest';
+  static const githubLatestReleaseApi =
+      'https://api.github.com/repos/KERNiis/wf-split/releases/latest';
 
   static const amneziaWgUrl =
       'https://github.com/amnezia-vpn/amneziawg-windows-client/releases/latest';

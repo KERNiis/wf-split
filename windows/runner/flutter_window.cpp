@@ -2,13 +2,110 @@
 
 #include <dwmapi.h>
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+
+namespace {
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kWmTrayIcon = WM_APP + 1;
+constexpr UINT kMenuOpen = 1001;
+constexpr UINT kMenuExit = 1002;
+
+void RunHidden(const wchar_t* cmd_line, DWORD wait_ms) {
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  std::wstring mutable_cmd(cmd_line);
+  if (::CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    ::WaitForSingleObject(pi.hProcess, wait_ms);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+  }
+}
+
+void StopSplitTunnelOnExit() {
+  RunHidden(L"sc.exe stop \"AmneziaWGTunnel$wf_split\"", 1800);
+  RunHidden(
+      L"\"C:\\Program Files\\AmneziaWG\\amneziawg.exe\" "
+      L"/uninstalltunnelservice wf_split",
+      2200);
+}
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
 FlutterWindow::~FlutterWindow() {}
+
+void FlutterWindow::AddTrayIcon() {
+  if (tray_added_) return;
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+
+  tray_icon_ = {};
+  tray_icon_.cbSize = sizeof(NOTIFYICONDATAW);
+  tray_icon_.hWnd = hwnd;
+  tray_icon_.uID = kTrayIconId;
+  tray_icon_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  tray_icon_.uCallbackMessage = kWmTrayIcon;
+  tray_icon_.hIcon = static_cast<HICON>(::LoadImageW(
+      ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+      ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON), 0));
+  wcscpy_s(tray_icon_.szTip, L"wf-split 1.0.1");
+
+  if (::Shell_NotifyIconW(NIM_ADD, &tray_icon_)) {
+    tray_added_ = true;
+  }
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (!tray_added_) return;
+  ::Shell_NotifyIconW(NIM_DELETE, &tray_icon_);
+  if (tray_icon_.hIcon) {
+    ::DestroyIcon(tray_icon_.hIcon);
+    tray_icon_.hIcon = nullptr;
+  }
+  tray_added_ = false;
+}
+
+void FlutterWindow::ShowFromTray() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  ::ShowWindow(hwnd, SW_SHOW);
+  if (::IsIconic(hwnd)) {
+    ::ShowWindow(hwnd, SW_RESTORE);
+  }
+  ::SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::ShowTrayMenu() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+
+  HMENU menu = ::CreatePopupMenu();
+  if (!menu) return;
+
+  // Use \u escapes so strings remain encoding-safe under any MSVC code page.
+  ::AppendMenuW(menu, MF_STRING, kMenuOpen,
+                L"\u041E\u0442\u043A\u0440\u044B\u0442\u044C wf-split");
+  ::SetMenuDefaultItem(menu, kMenuOpen, FALSE);
+  ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  ::AppendMenuW(menu, MF_STRING, kMenuExit,
+                L"\u0412\u044B\u0445\u043E\u0434");
+
+  POINT pt{};
+  ::GetCursorPos(&pt);
+  ::SetForegroundWindow(hwnd);
+  ::TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd,
+                   nullptr);
+  ::PostMessageW(hwnd, WM_NULL, 0, 0);
+  ::DestroyMenu(menu);
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -38,6 +135,10 @@ bool FlutterWindow::OnCreate() {
   ::DwmSetWindowAttribute(GetHandle(), 35, &caption_color, sizeof(caption_color));
   ::DwmSetWindowAttribute(GetHandle(), 36, &text_color, sizeof(text_color));
 
+  taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+  restore_window_msg_ = ::RegisterWindowMessageW(L"wf_split_restore_window_msg");
+  AddTrayIcon();
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -51,6 +152,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  RemoveTrayIcon();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -62,6 +164,63 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == taskbar_created_msg_ && taskbar_created_msg_ != 0) {
+    tray_added_ = false;
+    AddTrayIcon();
+    return 0;
+  }
+
+  if (message == restore_window_msg_ && restore_window_msg_ != 0) {
+    ShowFromTray();
+    return 0;
+  }
+
+  if (message == kWmTrayIcon) {
+    switch (LOWORD(lparam)) {
+      case WM_LBUTTONUP:
+      case WM_LBUTTONDBLCLK:
+        ShowFromTray();
+        return 0;
+      case WM_RBUTTONUP:
+      case WM_CONTEXTMENU:
+        ShowTrayMenu();
+        return 0;
+    }
+    return 0;
+  }
+
+  if (message == WM_COMMAND) {
+    switch (LOWORD(wparam)) {
+      case kMenuOpen:
+        ShowFromTray();
+        return 0;
+      case kMenuExit:
+        exiting_ = true;
+        RemoveTrayIcon();
+        StopSplitTunnelOnExit();
+        ::DestroyWindow(hwnd);
+        return 0;
+    }
+  }
+
+  if (message == WM_CLOSE && !exiting_) {
+    AddTrayIcon();
+    ::ShowWindow(hwnd, SW_HIDE);
+    if (!shown_tray_tip_ && tray_added_) {
+      shown_tray_tip_ = true;
+      tray_icon_.uFlags = NIF_INFO;
+      tray_icon_.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+      wcscpy_s(tray_icon_.szInfoTitle, L"wf-split");
+      wcscpy_s(tray_icon_.szInfo,
+               L"\u0421\u0432\u0451\u0440\u043D\u0443\u0442\u043E \u0432 "
+               L"\u0442\u0440\u0435\u0439. \u041F\u041A\u041C \u2014 "
+               L"\u0432\u044B\u0445\u043E\u0434.");
+      ::Shell_NotifyIconW(NIM_MODIFY, &tray_icon_);
+      tray_icon_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    }
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

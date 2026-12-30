@@ -6,13 +6,15 @@ import 'services/backend.dart';
 import 'services/paths.dart';
 import 'widgets/components.dart';
 
-void main() {
+void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const WfBypassApp());
+  runApp(WfBypassApp(initialArgs: args));
 }
 
 class WfBypassApp extends StatelessWidget {
-  const WfBypassApp({super.key});
+  const WfBypassApp({super.key, this.initialArgs = const []});
+
+  final List<String> initialArgs;
 
   @override
   Widget build(BuildContext context) {
@@ -36,13 +38,15 @@ class WfBypassApp extends StatelessWidget {
           radius: const Radius.circular(99),
         ),
       ),
-      home: const HomeScreen(),
+      home: HomeScreen(initialArgs: initialArgs),
     );
   }
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.initialArgs = const []});
+
+  final List<String> initialArgs;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -56,16 +60,51 @@ class _HomeScreenState extends State<HomeScreen> {
   NavSection _section = NavSection.overview;
   AppSnapshot? _snap;
   ServerScanResult? _scan;
+  ({String tag, String url})? _updateInfo;
   bool _busy = false;
   bool _scanning = false;
   bool _refreshing = false;
+  bool _autoArgHandled = false;
   String _busyTask = '';
 
   @override
   void initState() {
     super.initState();
     _backend = BypassBackend(onLog: _appendLog);
-    _refresh();
+    _init();
+  }
+
+  Future<void> _init() async {
+    await _refresh();
+    // Silent non-blocking GitHub update check.
+    _backend.checkLatestRelease().then((info) {
+      if (mounted && info != null) {
+        setState(() => _updateInfo = info);
+      }
+    });
+    if (!_autoArgHandled && widget.initialArgs.isNotEmpty) {
+      _autoArgHandled = true;
+      final flags = widget.initialArgs.map((e) => e.toLowerCase()).toSet();
+      if (flags.contains('--play')) {
+        final mode = flags.contains('--relays')
+            ? BypassMode.relaysAndChat
+            : BypassMode.cdnOnly;
+        await _runAction(
+          'Launch',
+          () => _backend.launchWarframeAndWatch(mode: mode),
+        );
+      } else if (flags.contains('--relays')) {
+        await _runAction(
+          'Relays',
+          () => _backend.startBypass(mode: BypassMode.relaysAndChat),
+        );
+      } else if (flags.contains('--cdn')) {
+        await _runAction(
+          'CDN',
+          () => _backend.startBypass(mode: BypassMode.cdnOnly),
+        );
+      }
+    }
   }
 
   @override
@@ -270,6 +309,44 @@ class _HomeScreenState extends State<HomeScreen> {
           _navItem(NavSection.zapret, Icons.shield_outlined, 'Zapret'),
           _navItem(NavSection.log, Icons.terminal_rounded, 'Лог'),
           const Spacer(),
+          if (_updateInfo != null) ...[
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Material(
+                color: const Color(0xFF1F1B14),
+                borderRadius: BorderRadius.circular(10),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: () => _backend.openUrl(_updateInfo!.url),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: AppColors.borderAccent),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.upgrade_rounded, size: 14, color: AppColors.accent),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'Доступна ${_updateInfo!.tag}',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                              color: AppColors.accent,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
           Container(height: 1, color: AppColors.border),
           const SizedBox(height: 12),
           Padding(
@@ -426,8 +503,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final tunVal = !snap.awgInstalled
         ? 'AmneziaWG не найден'
         : (snap.tunnel.running ? 'ON' : 'OFF');
+    final hsLabel = snap.tunnel.handshakeText == 'нет'
+        ? 'ожидание handshake'
+        : snap.tunnel.handshakeText;
     final tunSub = snap.tunnel.running
-        ? '${snap.tunnel.configName} · ${snap.tunnel.handshakeText}'
+        ? '${snap.tunnel.configName} · $hsLabel'
         : 'маршрут не активен';
 
     final zapTone = !snap.zapret.installed
@@ -469,9 +549,20 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    'Запущен сторонний туннель AmneziaWG: ${snap.tunnel.otherTunnels.join(', ')}. Если там 0.0.0.0/0 — выключи его в окне AmneziaWG.',
+                    'Запущен сторонний туннель AmneziaWG: ${snap.tunnel.otherTunnels.join(', ')}. Два туннеля сразу ломают DNS и интернет.',
                     style: const TextStyle(fontSize: 12, color: AppColors.warn),
                   ),
+                ),
+                const SizedBox(width: 10),
+                FlatButton(
+                  label: 'Выключить',
+                  danger: true,
+                  onPressed: _busy
+                      ? null
+                      : () => _runAction(
+                            'StopOther',
+                            _backend.stopOtherAmneziaTunnels,
+                          ),
                 ),
               ],
             ),
@@ -549,8 +640,21 @@ class _HomeScreenState extends State<HomeScreen> {
           runSpacing: 8,
           children: [
             FlatButton(
-              label: 'Включить (CDN)',
+              label: 'Обход + Warframe',
               primary: true,
+              icon: Icons.play_arrow_rounded,
+              busy: _busy && _busyTask == 'Launch',
+              onPressed: _busy
+                  ? null
+                  : () => _runAction(
+                        'Launch',
+                        () => _backend.launchWarframeAndWatch(
+                          mode: BypassMode.cdnOnly,
+                        ),
+                      ),
+            ),
+            FlatButton(
+              label: 'Только CDN',
               icon: Icons.bolt_rounded,
               busy: _busy && _busyTask == 'CDN',
               onPressed: _busy
@@ -572,19 +676,6 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
             ),
             FlatButton(
-              label: 'Запустить Warframe',
-              icon: Icons.play_arrow_rounded,
-              busy: _busy && _busyTask == 'Launch',
-              onPressed: _busy
-                  ? null
-                  : () => _runAction(
-                        'Launch',
-                        () => _backend.launchWarframeAndWatch(
-                          mode: BypassMode.cdnOnly,
-                        ),
-                      ),
-            ),
-            FlatButton(
               label: 'Остановить',
               icon: Icons.stop_rounded,
               danger: snap.tunnel.running,
@@ -602,7 +693,7 @@ class _HomeScreenState extends State<HomeScreen> {
         Text(
           snap.tunnel.running && snap.tunnel.routes.isNotEmpty
               ? 'Маршруты wf_split: ${snap.tunnel.routes.join(', ')}  ·  RX ${BypassBackend.formatBytes(snap.tunnel.rxBytes)} / TX ${BypassBackend.formatBytes(snap.tunnel.txBytes)}'
-              : '«CDN» и «Запустить Warframe» держат NAT открытым (только 23.216.134.0/24). «CDN + релеи и чат» добавляет 172.232.0.0/13 — может вызвать Strict NAT (172.16.0.2), жми только при FailedToJoin.',
+              : '«Обход + Warframe» включает wf_split (23.216.134.0/24, OPEN NAT) и сразу открывает игру. «CDN + релеи и чат» добавляет 172.232.0.0/13 — может дать Strict NAT.',
           style: const TextStyle(
             fontFamily: 'Consolas',
             fontSize: 11,
@@ -1181,6 +1272,36 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             const Spacer(),
+            FlatButton(
+              label: 'Экспорт отчёта',
+              icon: Icons.summarize_outlined,
+              onPressed: () {
+                final s = _snap;
+                final header = [
+                  'wf-split ${AppConstants.version} diagnostic report',
+                  if (s != null) ...[
+                    'AmneziaWG: ${s.awgInstalled ? 'installed' : 'missing'}',
+                    'Split-tunnel: ${s.tunnel.running ? 'ON (${s.tunnel.configName}, ${s.tunnel.mode}, hs=${s.tunnel.handshakeText})' : 'OFF'}',
+                    'Routes: ${s.tunnel.routes.join(', ')}',
+                    'Other AWG: ${s.tunnel.otherTunnels.isEmpty ? 'none' : s.tunnel.otherTunnels.join(', ')}',
+                    'WARP full: ${s.warpFullConnected ? 'CONNECTED' : 'OFF'}',
+                    'Zapret: ${s.zapret.installed ? (s.zapret.safe ? 'SAFE' : 'CONFLICT') : 'not installed'} (running=${s.zapret.running}, ipset=${s.zapret.ipsetStatus})',
+                    'NAT: ${s.nat.status} (ports=${s.nat.localPorts.join(',')}, err10054=${s.nat.errors10054}, unacked=${s.nat.unackedBinds})',
+                    'Firewall rules: ${s.firewallRuleCount}',
+                    'IPv6 default route: ${s.hasIpv6DefaultRoute}',
+                    'Configs: total=${s.configs.length} vault=${s.vaultCount} local=${s.localConfigsCount}',
+                  ],
+                  '--- logs (last 50) ---',
+                  ..._logs
+                      .skip(_logs.length > 50 ? _logs.length - 50 : 0)
+                      .map((e) => '${e.formattedTime}  ${e.level.padRight(4)}  ${e.message}'),
+                ].join('\n');
+                final clean = BypassBackend.redactText(header);
+                Clipboard.setData(ClipboardData(text: clean));
+                _appendLog('OK', 'Диагностический отчёт скопирован (ключи и путь профиля скрыты).');
+              },
+            ),
+            const SizedBox(width: 8),
             FlatButton(
               label: 'Копировать',
               icon: Icons.copy_rounded,
