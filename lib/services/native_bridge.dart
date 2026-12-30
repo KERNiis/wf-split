@@ -15,6 +15,10 @@ class NativeBridge {
     required String details,
     required String state,
     int? startTimestamp,
+    String btn1Label = '',
+    String btn1Url = '',
+    String btn2Label = '',
+    String btn2Url = '',
   }) async {
     try {
       final res = await _channel.invokeMethod<String>('discordRpcUpdate', {
@@ -22,6 +26,10 @@ class NativeBridge {
         'details': details,
         'state': state,
         'startTimestamp': startTimestamp ?? 0,
+        'btn1Label': btn1Label,
+        'btn1Url': btn1Url,
+        'btn2Label': btn2Label,
+        'btn2Url': btn2Url,
       });
       return res ?? 'error';
     } catch (_) {

@@ -172,20 +172,24 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     final s = _snap;
     final details = s?.warframeRunning == true
-        ? 'В Warframe'
-        : 'wf-split ${AppConstants.version}';
+        ? 'Warframe · без Strict NAT'
+        : 'wf-split ${AppConstants.version} · обход ТСПУ';
     final modeText = s?.tunnel.mode == 'RELAYS' ? 'CDN + релеи' : 'CDN';
     final natText = (s != null && s.nat.status != 'UNKNOWN')
         ? ' · NAT ${s.nat.status}'
         : '';
     final state = s?.tunnel.running == true
         ? 'wf_split: ON ($modeText)$natText'
-        : 'wf_split: OFF';
+        : 'Низкий пинг · открытый NAT';
     final status = await NativeBridge.updateDiscordRpc(
       clientId: _settings.discordClientId,
       details: details,
       state: state,
       startTimestamp: _sessionStartUnix,
+      btn1Label: 'wf-split на GitHub',
+      btn1Url: 'https://github.com/KERNiis/wf-split',
+      btn2Label: 'Скачать релиз',
+      btn2Url: 'https://github.com/KERNiis/wf-split/releases/latest',
     );
     final label = switch (status) {
       'ok' => 'подключено',
@@ -1712,7 +1716,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(height: 8),
               const Text(
-                'Нужен бесплатный Client ID из Discord Developer Portal (New Application → General Information → Application ID). Без него RPC остаётся выключенным.',
+                'Встроен официальный Application ID wf-split (кнопки ведут на GitHub и свежий релиз). При желании можно отключить тумблером выше или указать свой ID.',
                 style: TextStyle(fontSize: 11, color: AppColors.textMuted),
               ),
             ],

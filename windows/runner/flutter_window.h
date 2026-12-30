@@ -36,7 +36,11 @@ class FlutterWindow : public Win32Window {
   std::string UpdateDiscordRpc(const std::string& client_id,
                                const std::string& details,
                                const std::string& state,
-                               int64_t start_ts);
+                               int64_t start_ts,
+                               const std::string& btn1_label,
+                               const std::string& btn1_url,
+                               const std::string& btn2_label,
+                               const std::string& btn2_url);
 
   // The project to run.
   flutter::DartProject project_;

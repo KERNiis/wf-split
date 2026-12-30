@@ -60,6 +60,8 @@ class AccentPreset {
 }
 
 class AppSettings {
+  static const String defaultDiscordClientId = '1587850115987808348';
+
   const AppSettings({
     this.accentKey = 'gold',
     this.minimizeToTray = true,
@@ -69,8 +71,8 @@ class AppSettings {
     this.autoStopOnGameExit = true,
     this.preferredMimic = 'auto', // auto | stun | quic | sip | dns
     this.saveGeneratedToLocal = false,
-    this.discordRpcEnabled = false,
-    this.discordClientId = '',
+    this.discordRpcEnabled = true,
+    this.discordClientId = defaultDiscordClientId,
   });
 
   final String accentKey;
@@ -141,8 +143,11 @@ class AppSettings {
           ? mimic
           : 'auto',
       saveGeneratedToLocal: json['saveGeneratedToLocal'] == true,
-      discordRpcEnabled: json['discordRpcEnabled'] == true,
-      discordClientId: '${json['discordClientId'] ?? ''}'.trim(),
+      discordRpcEnabled: json['discordRpcEnabled'] != false,
+      discordClientId: () {
+        final v = '${json['discordClientId'] ?? ''}'.trim();
+        return v.isEmpty ? defaultDiscordClientId : v;
+      }(),
     );
   }
 

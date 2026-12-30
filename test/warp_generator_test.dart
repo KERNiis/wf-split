@@ -188,5 +188,7 @@ void main() {
     final clamped = AppSettings.fromJson({'launcherWaitSec': 5, 'accentKey': 'nope'});
     expect(clamped.launcherWaitSec, 25);
     expect(clamped.accentKey, 'gold');
+    expect(clamped.discordRpcEnabled, isTrue);
+    expect(clamped.discordClientId, AppSettings.defaultDiscordClientId);
   });
 }

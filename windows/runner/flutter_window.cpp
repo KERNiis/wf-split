@@ -191,7 +191,11 @@ void FlutterWindow::CloseDiscordPipe() {
 std::string FlutterWindow::UpdateDiscordRpc(const std::string& client_id,
                                             const std::string& details,
                                             const std::string& state,
-                                            int64_t start_ts) {
+                                            int64_t start_ts,
+                                            const std::string& btn1_label,
+                                            const std::string& btn1_url,
+                                            const std::string& btn2_label,
+                                            const std::string& btn2_url) {
   if (client_id.empty()) {
     CloseDiscordPipe();
     return "no_client_id";
@@ -231,6 +235,21 @@ std::string FlutterWindow::UpdateDiscordRpc(const std::string& client_id,
   activity += "\"state\":\"" + EscapeJson(state) + "\"";
   if (start_ts > 0) {
     activity += ",\"timestamps\":{\"start\":" + std::to_string(start_ts) + "}";
+  }
+  bool has_btn1 = !btn1_label.empty() && !btn1_url.empty();
+  bool has_btn2 = !btn2_label.empty() && !btn2_url.empty();
+  if (has_btn1 || has_btn2) {
+    activity += ",\"buttons\":[";
+    if (has_btn1) {
+      activity += "{\"label\":\"" + EscapeJson(btn1_label) +
+                  "\",\"url\":\"" + EscapeJson(btn1_url) + "\"}";
+    }
+    if (has_btn1 && has_btn2) activity += ",";
+    if (has_btn2) {
+      activity += "{\"label\":\"" + EscapeJson(btn2_label) +
+                  "\",\"url\":\"" + EscapeJson(btn2_url) + "\"}";
+    }
+    activity += "]";
   }
   activity += "}";
 
@@ -290,6 +309,10 @@ void FlutterWindow::SetupMethodChannel() {
             client_id = read_str("clientId");
             details = read_str("details");
             state = read_str("state");
+            std::string btn1_label = read_str("btn1Label");
+            std::string btn1_url = read_str("btn1Url");
+            std::string btn2_label = read_str("btn2Label");
+            std::string btn2_url = read_str("btn2Url");
             auto ts_it = args->find(flutter::EncodableValue("startTimestamp"));
             if (ts_it != args->end()) {
               if (const auto* i32 = std::get_if<int32_t>(&ts_it->second)) {
@@ -299,9 +322,14 @@ void FlutterWindow::SetupMethodChannel() {
                 start_ts = *i64;
               }
             }
+            std::string status = UpdateDiscordRpc(
+                client_id, details, state, start_ts, btn1_label, btn1_url,
+                btn2_label, btn2_url);
+            result->Success(flutter::EncodableValue(status));
+            return;
           }
           std::string status =
-              UpdateDiscordRpc(client_id, details, state, start_ts);
+              UpdateDiscordRpc(client_id, details, state, start_ts, "", "", "", "");
           result->Success(flutter::EncodableValue(status));
           return;
         }
