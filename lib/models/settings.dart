@@ -63,7 +63,6 @@ class AppSettings {
   static const String defaultDiscordClientId = '1587850115987808348';
 
   const AppSettings({
-    this.accentKey = 'gold',
     this.minimizeToTray = true,
     this.checkUpdatesOnStart = true,
     this.defaultBypassMode = BypassMode.cdnOnly,
@@ -72,10 +71,8 @@ class AppSettings {
     this.preferredMimic = 'auto', // auto | stun | quic | sip | dns
     this.saveGeneratedToLocal = false,
     this.discordRpcEnabled = true,
-    this.discordClientId = defaultDiscordClientId,
   });
 
-  final String accentKey;
   final bool minimizeToTray;
   final bool checkUpdatesOnStart;
   final BypassMode defaultBypassMode;
@@ -84,10 +81,8 @@ class AppSettings {
   final String preferredMimic;
   final bool saveGeneratedToLocal;
   final bool discordRpcEnabled;
-  final String discordClientId;
 
   AppSettings copyWith({
-    String? accentKey,
     bool? minimizeToTray,
     bool? checkUpdatesOnStart,
     BypassMode? defaultBypassMode,
@@ -96,10 +91,8 @@ class AppSettings {
     String? preferredMimic,
     bool? saveGeneratedToLocal,
     bool? discordRpcEnabled,
-    String? discordClientId,
   }) {
     return AppSettings(
-      accentKey: accentKey ?? this.accentKey,
       minimizeToTray: minimizeToTray ?? this.minimizeToTray,
       checkUpdatesOnStart: checkUpdatesOnStart ?? this.checkUpdatesOnStart,
       defaultBypassMode: defaultBypassMode ?? this.defaultBypassMode,
@@ -108,12 +101,10 @@ class AppSettings {
       preferredMimic: preferredMimic ?? this.preferredMimic,
       saveGeneratedToLocal: saveGeneratedToLocal ?? this.saveGeneratedToLocal,
       discordRpcEnabled: discordRpcEnabled ?? this.discordRpcEnabled,
-      discordClientId: discordClientId ?? this.discordClientId,
     );
   }
 
   Map<String, dynamic> toJson() => {
-        'accentKey': accentKey,
         'minimizeToTray': minimizeToTray,
         'checkUpdatesOnStart': checkUpdatesOnStart,
         'defaultBypassMode':
@@ -123,7 +114,6 @@ class AppSettings {
         'preferredMimic': preferredMimic,
         'saveGeneratedToLocal': saveGeneratedToLocal,
         'discordRpcEnabled': discordRpcEnabled,
-        'discordClientId': discordClientId.trim(),
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) {
@@ -132,7 +122,6 @@ class AppSettings {
     final wait = rawWait is int ? rawWait : int.tryParse('$rawWait') ?? 90;
     final mimic = '${json['preferredMimic'] ?? 'auto'}';
     return AppSettings(
-      accentKey: AccentPreset.byKey('${json['accentKey'] ?? 'gold'}').key,
       minimizeToTray: json['minimizeToTray'] != false,
       checkUpdatesOnStart: json['checkUpdatesOnStart'] != false,
       defaultBypassMode:
@@ -144,10 +133,6 @@ class AppSettings {
           : 'auto',
       saveGeneratedToLocal: json['saveGeneratedToLocal'] == true,
       discordRpcEnabled: json['discordRpcEnabled'] != false,
-      discordClientId: () {
-        final v = '${json['discordClientId'] ?? ''}'.trim();
-        return v.isEmpty ? defaultDiscordClientId : v;
-      }(),
     );
   }
 

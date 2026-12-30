@@ -3,7 +3,7 @@ import 'dart:io';
 import '../models/models.dart';
 
 class AppConstants {
-  static const version = '1.1';
+  static const version = '1.1.1';
   static const tunnelName = 'wf_split';
   static const serviceName = r'AmneziaWGTunnel$wf_split';
   static const zapretSvcKey = r'HKLM:\SYSTEM\CurrentControlSet\Services\zapret';

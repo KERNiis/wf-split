@@ -5,6 +5,7 @@
 #include <dwmapi.h>
 #include <optional>
 #include <string>
+#include <winsvc.h>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
@@ -30,8 +31,21 @@ void RunHidden(const wchar_t* cmd_line, DWORD wait_ms) {
   }
 }
 
+bool SplitTunnelServiceExists() {
+  SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+  if (!scm) return false;
+  SC_HANDLE svc = ::OpenServiceW(scm, L"AmneziaWGTunnel$wf_split", SERVICE_QUERY_STATUS);
+  bool exists = (svc != nullptr);
+  if (svc) ::CloseServiceHandle(svc);
+  ::CloseServiceHandle(scm);
+  return exists;
+}
+
 void StopSplitTunnelOnExit() {
+  // Guard with SCM check so amneziawg.exe never pops a GUI error when not installed.
+  if (!SplitTunnelServiceExists()) return;
   RunHidden(L"sc.exe stop \"AmneziaWGTunnel$wf_split\"", 1800);
+  if (!SplitTunnelServiceExists()) return;
   RunHidden(
       L"\"C:\\Program Files\\AmneziaWG\\amneziawg.exe\" "
       L"/uninstalltunnelservice wf_split",
@@ -127,9 +141,9 @@ void FlutterWindow::AddTrayIcon() {
   tray_icon_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
   tray_icon_.uCallbackMessage = kWmTrayIcon;
   tray_icon_.hIcon = static_cast<HICON>(::LoadImageW(
-      ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+      ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_TRAY_ICON), IMAGE_ICON,
       ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON), 0));
-  wcscpy_s(tray_icon_.szTip, L"wf-split 1.1");
+  wcscpy_s(tray_icon_.szTip, L"WF-Split 1.1.1");
 
   if (::Shell_NotifyIconW(NIM_ADD, &tray_icon_)) {
     tray_added_ = true;
@@ -165,7 +179,7 @@ void FlutterWindow::ShowTrayMenu() {
 
   // Use \u escapes so strings remain encoding-safe under any MSVC code page.
   ::AppendMenuW(menu, MF_STRING, kMenuOpen,
-                L"\u041E\u0442\u043A\u0440\u044B\u0442\u044C wf-split");
+                L"\u041E\u0442\u043A\u0440\u044B\u0442\u044C WF-Split");
   ::SetMenuDefaultItem(menu, kMenuOpen, FALSE);
   ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   ::AppendMenuW(menu, MF_STRING, kMenuExit,
@@ -224,13 +238,14 @@ std::string FlutterWindow::UpdateDiscordRpc(const std::string& client_id,
       return "error";
     }
     discord_client_id_ = client_id;
-    ::Sleep(80);
+    ::Sleep(160);
     DrainDiscordPipe(discord_pipe_);
   } else {
     DrainDiscordPipe(discord_pipe_);
   }
 
   std::string activity = "{";
+  activity += "\"type\":0,";
   activity += "\"details\":\"" + EscapeJson(details) + "\",";
   activity += "\"state\":\"" + EscapeJson(state) + "\"";
   if (start_ts > 0) {
@@ -365,6 +380,22 @@ bool FlutterWindow::OnCreate() {
   ::DwmSetWindowAttribute(GetHandle(), 35, &caption_color, sizeof(caption_color));
   ::DwmSetWindowAttribute(GetHandle(), 36, &text_color, sizeof(text_color));
 
+  // Explicitly set both taskbar (big) and titlebar (small) icons from IDI_APP_ICON.
+  big_window_icon_ = static_cast<HICON>(::LoadImageW(
+      ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+      ::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON), 0));
+  small_window_icon_ = static_cast<HICON>(::LoadImageW(
+      ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+      ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON), 0));
+  if (big_window_icon_) {
+    ::SendMessageW(GetHandle(), WM_SETICON, ICON_BIG,
+                   reinterpret_cast<LPARAM>(big_window_icon_));
+  }
+  if (small_window_icon_) {
+    ::SendMessageW(GetHandle(), WM_SETICON, ICON_SMALL,
+                   reinterpret_cast<LPARAM>(small_window_icon_));
+  }
+
   taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
   restore_window_msg_ = ::RegisterWindowMessageW(L"wf_split_restore_window_msg");
   SetupMethodChannel();
@@ -385,6 +416,14 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   CloseDiscordPipe();
   RemoveTrayIcon();
+  if (big_window_icon_) {
+    ::DestroyIcon(big_window_icon_);
+    big_window_icon_ = nullptr;
+  }
+  if (small_window_icon_) {
+    ::DestroyIcon(small_window_icon_);
+    small_window_icon_ = nullptr;
+  }
   channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -447,18 +486,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
     AddTrayIcon();
     ::ShowWindow(hwnd, SW_HIDE);
-    if (!shown_tray_tip_ && tray_added_) {
-      shown_tray_tip_ = true;
-      tray_icon_.uFlags = NIF_INFO;
-      tray_icon_.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
-      wcscpy_s(tray_icon_.szInfoTitle, L"wf-split");
-      wcscpy_s(tray_icon_.szInfo,
-               L"\u0421\u0432\u0451\u0440\u043D\u0443\u0442\u043E \u0432 "
-               L"\u0442\u0440\u0435\u0439. \u041F\u041A\u041C \u2014 "
-               L"\u0432\u044B\u0445\u043E\u0434.");
-      ::Shell_NotifyIconW(NIM_MODIFY, &tray_icon_);
-      tray_icon_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    }
     return 0;
   }
 

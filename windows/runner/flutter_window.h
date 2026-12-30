@@ -50,10 +50,11 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
 
   NOTIFYICONDATAW tray_icon_{};
+  HICON big_window_icon_ = nullptr;
+  HICON small_window_icon_ = nullptr;
   bool tray_added_ = false;
   bool exiting_ = false;
   bool minimize_to_tray_ = true;
-  bool shown_tray_tip_ = false;
   UINT taskbar_created_msg_ = 0;
   UINT restore_window_msg_ = 0;
 

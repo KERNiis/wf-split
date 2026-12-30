@@ -83,34 +83,13 @@ class FramedEmblem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final radius = size * 0.24;
-    final stroke = (size * 0.03).clamp(1.2, 2.2);
     return SizedBox(
       width: size,
       height: size,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(radius),
-            child: Image.asset(
-              'assets/images/app_emblem.png',
-              fit: BoxFit.cover,
-              filterQuality: FilterQuality.high,
-            ),
-          ),
-          IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(radius),
-                border: Border.all(
-                  color: const Color(0xFF736346),
-                  width: stroke,
-                ),
-              ),
-            ),
-          ),
-        ],
+      child: Image.asset(
+        'assets/images/app_emblem.png',
+        fit: BoxFit.contain,
+        filterQuality: FilterQuality.high,
       ),
     );
   }

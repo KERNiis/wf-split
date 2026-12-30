@@ -2083,7 +2083,7 @@ if ($zSvc -and $zSvc.Status -eq 'Running') { Restart-Service -Name 'zapret' -For
 \$sc.TargetPath = '${exe.replaceAll("'", "''")}'
 \$sc.WorkingDirectory = '${workDir.replaceAll("'", "''")}'
 \$sc.IconLocation = '${icon.replaceAll("'", "''")}'
-\$sc.Description = 'wf-split ${AppConstants.version}'
+\$sc.Description = 'WF-Split ${AppConstants.version}'
 \$sc.Save()
 ''');
     _ok('Ярлык создан: ${AppPaths.bypassShortcut}');
@@ -2198,10 +2198,10 @@ $fw = @(Get-NetFirewallRule -Name 'WarframeBypass_*' -ErrorAction SilentlyContin
       String two(int n) => n.toString().padLeft(2, '0');
       final stamp =
           '${now.year}${two(now.month)}${two(now.day)}-${two(now.hour)}${two(now.minute)}${two(now.second)}';
-      final outPath = '${AppPaths.desktopDir}\\wf-split-diag-$stamp.txt';
+      final outPath = '${AppPaths.desktopDir}\\WF-Split-diag-$stamp.txt';
 
       final sb = StringBuffer()
-        ..writeln('=== wf-split ${AppConstants.version} diagnostic bundle ===')
+        ..writeln('=== WF-Split ${AppConstants.version} diagnostic bundle ===')
         ..writeln('Generated: ${now.toIso8601String()}')
         ..writeln('')
         ..writeln('=== SYSTEM ===')
@@ -2239,7 +2239,7 @@ $fw = @(Get-NetFirewallRule -Name 'WarframeBypass_*' -ErrorAction SilentlyContin
 
       sb
         ..writeln('=== SETTINGS ===')
-        ..writeln('accent=${settings.accentKey} tray=${settings.minimizeToTray} updates=${settings.checkUpdatesOnStart} mode=${settings.defaultBypassMode.name} wait=${settings.launcherWaitSec}s autoStop=${settings.autoStopOnGameExit} mimic=${settings.preferredMimic} rpc=${settings.discordRpcEnabled} clientId=${settings.discordClientId.isEmpty ? 'empty' : 'set'}')
+        ..writeln('tray=${settings.minimizeToTray} updates=${settings.checkUpdatesOnStart} mode=${settings.defaultBypassMode.name} wait=${settings.launcherWaitSec}s autoStop=${settings.autoStopOnGameExit} mimic=${settings.preferredMimic} rpc=${settings.discordRpcEnabled}')
         ..writeln('');
 
       if (scan != null) {

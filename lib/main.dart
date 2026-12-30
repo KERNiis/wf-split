@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -30,14 +32,13 @@ class _WfBypassAppState extends State<WfBypassApp> {
   void initState() {
     super.initState();
     _settings = AppSettings.loadFromFile(AppPaths.settingsFile);
-    AppColors.applyPreset(AccentPreset.byKey(_settings.accentKey));
+    AppColors.applyPreset(AccentPreset.all.first);
     NativeBridge.setMinimizeToTray(_settings.minimizeToTray);
   }
 
   void _updateSettings(AppSettings next) {
     setState(() {
       _settings = next;
-      AppColors.applyPreset(AccentPreset.byKey(next.accentKey));
     });
     try {
       next.saveToFile(AppPaths.settingsFile);
@@ -48,7 +49,7 @@ class _WfBypassAppState extends State<WfBypassApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'wf-split ${AppConstants.version}',
+      title: 'WF-Split ${AppConstants.version}',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
@@ -96,8 +97,8 @@ class _HomeScreenState extends State<HomeScreen> {
   late final BypassBackend _backend;
   final List<LogEntry> _logs = [];
   final ScrollController _logCtrl = ScrollController();
-  late final TextEditingController _discordIdCtrl;
   final int _sessionStartUnix = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  Timer? _rpcTimer;
 
   NavSection _section = NavSection.overview;
   AppSnapshot? _snap;
@@ -116,13 +117,17 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _backend = BypassBackend(onLog: _appendLog);
-    _discordIdCtrl = TextEditingController(text: _settings.discordClientId);
     _init();
   }
 
   Future<void> _init() async {
     await _refresh();
     await _syncDiscordRpc();
+    _rpcTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted && _settings.discordRpcEnabled) {
+        _syncDiscordRpc();
+      }
+    });
     if (_settings.checkUpdatesOnStart) {
       _backend.checkLatestRelease().then((info) {
         if (mounted && info != null) {
@@ -165,15 +170,10 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) setState(() => _discordStatus = 'выключено');
       return;
     }
-    if (_settings.discordClientId.trim().isEmpty) {
-      await NativeBridge.clearDiscordRpc();
-      if (mounted) setState(() => _discordStatus = 'не указан Client ID');
-      return;
-    }
     final s = _snap;
     final details = s?.warframeRunning == true
         ? 'Warframe · без Strict NAT'
-        : 'wf-split ${AppConstants.version} · обход ТСПУ';
+        : 'WF-Split · обход ТСПУ';
     final modeText = s?.tunnel.mode == 'RELAYS' ? 'CDN + релеи' : 'CDN';
     final natText = (s != null && s.nat.status != 'UNKNOWN')
         ? ' · NAT ${s.nat.status}'
@@ -182,11 +182,11 @@ class _HomeScreenState extends State<HomeScreen> {
         ? 'wf_split: ON ($modeText)$natText'
         : 'Низкий пинг · открытый NAT';
     final status = await NativeBridge.updateDiscordRpc(
-      clientId: _settings.discordClientId,
+      clientId: AppSettings.defaultDiscordClientId,
       details: details,
       state: state,
       startTimestamp: _sessionStartUnix,
-      btn1Label: 'wf-split на GitHub',
+      btn1Label: 'WF-Split на GitHub',
       btn1Url: 'https://github.com/KERNiis/wf-split',
       btn2Label: 'Скачать релиз',
       btn2Url: 'https://github.com/KERNiis/wf-split/releases/latest',
@@ -217,9 +217,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _rpcTimer?.cancel();
     _backend.cancelWatchdog();
     NativeBridge.clearDiscordRpc();
-    _discordIdCtrl.dispose();
     _logCtrl.dispose();
     super.dispose();
   }
@@ -403,7 +403,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(height: 3),
                 const Text(
-                  'wf-split ${AppConstants.version}',
+                  'WF-Split ${AppConstants.version}',
                   style: TextStyle(
                     fontFamily: AppFonts.mono,
                     fontSize: 11,
@@ -1415,7 +1415,7 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed: () {
                 final s = _snap;
                 final header = [
-                  'wf-split ${AppConstants.version} diagnostic report',
+                  'WF-Split ${AppConstants.version} diagnostic report',
                   if (s != null) ...[
                     'AmneziaWG: ${s.awgInstalled ? 'installed' : 'missing'}',
                     'Split-tunnel: ${s.tunnel.running ? 'ON (${s.tunnel.configName}, ${s.tunnel.mode}, hs=${s.tunnel.handshakeText})' : 'OFF'}',
@@ -1497,25 +1497,6 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               const SectionLabel('Интерфейс'),
               const SizedBox(height: 12),
-              const Text(
-                'Акцент оформления',
-                style: TextStyle(fontSize: 12.5, color: AppColors.textSub),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final preset in AccentPreset.all)
-                    _choiceChip(
-                      label: preset.label,
-                      selected: s.accentKey == preset.key,
-                      swatch: Color(preset.accent),
-                      onTap: () => _applySettings(s.copyWith(accentKey: preset.key)),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 14),
               _toggleRow(
                 title: 'Сворачивать в трей при закрытии',
                 sub: 'Крестик (X) прячет окно вместо полного выхода.',
@@ -1653,72 +1634,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 onChanged: (v) =>
                     _applySettings(s.copyWith(discordRpcEnabled: v), syncRpc: true),
               ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _discordIdCtrl,
-                      style: const TextStyle(
-                        fontFamily: AppFonts.mono,
-                        fontSize: 12.5,
-                        color: AppColors.text,
-                      ),
-                      decoration: InputDecoration(
-                        hintText: 'Discord Application Client ID (цифры)',
-                        hintStyle: const TextStyle(
-                          fontFamily: AppFonts.body,
-                          fontSize: 12,
-                          color: AppColors.textMuted,
-                        ),
-                        isDense: true,
-                        filled: true,
-                        fillColor: AppColors.bg,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 11,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: const BorderSide(color: AppColors.border),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: const BorderSide(color: AppColors.border),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(color: AppColors.accent),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  FlatButton(
-                    label: 'Применить',
-                    primary: true,
-                    onPressed: () {
-                      final id = _discordIdCtrl.text.trim();
-                      _applySettings(
-                        s.copyWith(discordClientId: id),
-                        syncRpc: true,
-                      );
-                    },
-                  ),
-                  const SizedBox(width: 8),
-                  FlatButton(
-                    label: 'Портал',
-                    icon: Icons.open_in_new_rounded,
-                    onPressed: () => _backend
-                        .openUrl('https://discord.com/developers/applications'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              const Text(
-                'Встроен официальный Application ID wf-split (кнопки ведут на GitHub и свежий релиз). При желании можно отключить тумблером выше или указать свой ID.',
-                style: TextStyle(fontSize: 11, color: AppColors.textMuted),
-              ),
             ],
           ),
         ),
@@ -1766,7 +1681,6 @@ class _HomeScreenState extends State<HomeScreen> {
     required String label,
     required bool selected,
     required VoidCallback onTap,
-    Color? swatch,
   }) {
     return Material(
       color: selected ? const Color(0xFF221E17) : AppColors.bg,
@@ -1783,26 +1697,13 @@ class _HomeScreenState extends State<HomeScreen> {
               width: 1,
             ),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (swatch != null) ...[
-                Container(
-                  width: 9,
-                  height: 9,
-                  decoration: BoxDecoration(color: swatch, shape: BoxShape.circle),
-                ),
-                const SizedBox(width: 7),
-              ],
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                  color: selected ? AppColors.accent : AppColors.textSub,
-                ),
-              ),
-            ],
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              color: selected ? AppColors.accent : AppColors.textSub,
+            ),
           ),
         ),
       ),

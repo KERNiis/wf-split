@@ -165,7 +165,6 @@ void main() {
 
   test('AppSettings serializes and clamps cleanly', () {
     const src = AppSettings(
-      accentKey: 'teal',
       minimizeToTray: false,
       checkUpdatesOnStart: false,
       defaultBypassMode: BypassMode.relaysAndChat,
@@ -173,22 +172,17 @@ void main() {
       autoStopOnGameExit: false,
       preferredMimic: 'quic',
       saveGeneratedToLocal: true,
-      discordRpcEnabled: true,
-      discordClientId: '1234567890',
+      discordRpcEnabled: false,
     );
     final restored = AppSettings.fromJson(src.toJson());
-    expect(restored.accentKey, 'teal');
     expect(restored.minimizeToTray, isFalse);
     expect(restored.defaultBypassMode, BypassMode.relaysAndChat);
     expect(restored.launcherWaitSec, 120);
     expect(restored.preferredMimic, 'quic');
-    expect(restored.discordRpcEnabled, isTrue);
-    expect(restored.discordClientId, '1234567890');
+    expect(restored.discordRpcEnabled, isFalse);
 
-    final clamped = AppSettings.fromJson({'launcherWaitSec': 5, 'accentKey': 'nope'});
-    expect(clamped.launcherWaitSec, 25);
-    expect(clamped.accentKey, 'gold');
-    expect(clamped.discordRpcEnabled, isTrue);
-    expect(clamped.discordClientId, AppSettings.defaultDiscordClientId);
+    final defaults = AppSettings.fromJson({'launcherWaitSec': 5});
+    expect(defaults.launcherWaitSec, 25);
+    expect(defaults.discordRpcEnabled, isTrue);
   });
 }

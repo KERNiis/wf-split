@@ -13,7 +13,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   HANDLE instance_mutex = ::CreateMutexW(nullptr, TRUE, kMutexName);
   if (instance_mutex && ::GetLastError() == ERROR_ALREADY_EXISTS) {
     UINT restore_msg = ::RegisterWindowMessageW(kRestoreMsgName);
-    HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"wf-split 1.1");
+    HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"WF-Split 1.1.1");
     if (existing) {
       DWORD pid = 0;
       ::GetWindowThreadProcessId(existing, &pid);
@@ -48,7 +48,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(120, 80);
   Win32Window::Size size(1040, 680);
-  if (!window.Create(L"wf-split 1.1", origin, size)) {
+  if (!window.Create(L"WF-Split 1.1.1", origin, size)) {
     if (instance_mutex) ::CloseHandle(instance_mutex);
     return EXIT_FAILURE;
   }
